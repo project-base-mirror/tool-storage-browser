@@ -36,9 +36,8 @@ public sealed partial class MainFormInteractionTests
                 Assert.True(menu.Items.IndexOf(download) < menu.Items.IndexOf(
                     FindMenuItem(menu.Items, "CdnObjectContextMenu")));
 
-                // This menu is independent of CDN configuration, and adding it must not shift
-                // the existing index-based enablement of version history.
-                var versions = Assert.IsType<ToolStripMenuItem>(menu.Items[11]);
+                // These distinct operations keep their own enablement as new commands are added.
+                var versions = FindMenuItem(menu.Items, "ObjectVersionsContextMenu");
                 Assert.Equal("查看 / 恢复历史版本...", versions.Text);
                 void OpenMenu() => typeof(ToolStripDropDown).GetMethod("OnOpening",
                     BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(menu, [new CancelEventArgs()]);

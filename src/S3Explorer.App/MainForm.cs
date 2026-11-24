@@ -68,7 +68,6 @@ internal sealed partial class MainForm : Form
     private readonly ContextMenuStrip _accountMenu = new();
     private readonly ContextMenuStrip _groupMenu = new();
     private readonly ContextMenuStrip _bucketMenu = new();
-    private readonly ContextMenuStrip _objectMenu = new();
     private readonly PersistentTransferQueue _transferQueue;
     private readonly TransferRuntimeConfiguration _transferRuntime;
     private readonly IFolderSyncJobStore _syncJobStore;
@@ -255,9 +254,9 @@ internal sealed partial class MainForm : Form
         edit.DropDownItems.Add(Command("clipboard-paste", "粘贴", async (_, _) => await PasteObjectClipboardAsync(), Keys.Control | Keys.V));
         edit.DropDownItems.Add(Command("clipboard-cancel", "取消文件剪贴板 / 下载", async (_, _) => await CancelFileClipboardAsync()));
         edit.DropDownItems.Add(new ToolStripSeparator());
-        edit.DropDownItems.Add(Command("copy-path", "复制对象路径", (_, _) => CopySelectedPaths()));
+        edit.DropDownItems.Add(Command("copy-path", "复制对象路径", async (_, _) => await CopySelectedPathsAsync()));
         edit.DropDownItems.Add(Command("copy-url", "复制对象 URL", (_, _) => CopySelectedUrls()));
-        edit.DropDownItems.Add(Command("copy-key", "复制对象 Key", (_, _) => CopySelectedKeys()));
+        edit.DropDownItems.Add(Command("copy-key", "复制对象 Key", async (_, _) => await CopySelectedKeysAsync()));
         edit.DropDownItems.Add(new ToolStripSeparator());
         edit.DropDownItems.Add(Command("rename", "重命名", async (_, _) => await RenameSelectedAsync(), Keys.F2));
         edit.DropDownItems.Add(Command("delete-object", "删除", async (_, _) => await DeleteSelectedAsync(), Keys.Delete));
@@ -495,50 +494,6 @@ internal sealed partial class MainForm : Form
         };
     }
 
-    private void BuildObjectContextMenu()
-    {
-        _objectMenu.Items.Add("复制", UiIcons.Create(UiIconKind.Copy, 16), async (_, _) => await CopySelectionToObjectClipboardAsync(false));
-        _objectMenu.Items.Add("剪切", UiIcons.Create(UiIconKind.Move, 16), async (_, _) => await CopySelectionToObjectClipboardAsync(true));
-        _objectMenu.Items.Add("粘贴", UiIcons.Create(UiIconKind.Copy, 16), async (_, _) => await PasteObjectClipboardAsync());
-        _objectMenu.Items.Add(new ToolStripSeparator());
-        _objectMenu.Items.Add("复制到...", UiIcons.Create(UiIconKind.Copy, 16), async (_, _) => await CopyOrMoveSelectedAsync(false));
-        _objectMenu.Items.Add("移动到...", UiIcons.Create(UiIconKind.Move, 16), async (_, _) => await CopyOrMoveSelectedAsync(true));
-        _objectMenu.Items.Add("重命名...", UiIcons.Create(UiIconKind.Properties, 16), async (_, _) => await RenameSelectedAsync());
-        _objectMenu.Items.Add("删除", UiIcons.Create(UiIconKind.Delete, 16), async (_, _) => await DeleteSelectedAsync());
-        _objectMenu.Items.Add(new ToolStripSeparator());
-        _objectMenu.Items.Add("属性...", UiIcons.Create(UiIconKind.Properties, 16), async (_, _) => await ShowPropertiesAsync());
-        _objectMenu.Items.Add("批量 Header / Metadata...", UiIcons.Create(UiIconKind.Properties, 16), async (_, _) => await EditBatchMetadataAsync());
-        _objectMenu.Items.Add("查看 / 恢复历史版本...", UiIcons.Create(UiIconKind.Properties, 16), async (_, _) => await ShowObjectVersionsAsync(true));
-        _objectMenu.Items.Add(new ToolStripSeparator());
-        var download = ContextCommand("download", "下载...", UiIconKind.Download,
-            async (_, _) => await RunUiCommandAsync("下载", DownloadSelectedAsync));
-        download.Name = "ObjectDownloadContextMenu";
-        download.ToolTipText = "直接从对象存储下载所选文件或文件夹";
-        _objectMenu.Items.Add(download);
-        _objectMenu.Items.Add(BuildObjectCdnContextMenu());
-        _objectMenu.Items.Add(new ToolStripSeparator());
-        var preview = _objectMenu.Items.Add("内容预览 / 编辑...", UiIcons.Create(UiIconKind.Properties, 16),
-            async (_, _) => await RunUiCommandAsync("对象预览", PreviewSelectedObjectAsync));
-        _objectMenu.Opening += (_, _) =>
-        {
-            var entries = SelectedEntries();
-            var any = entries.Count > 0;
-            var oneFile = entries.Count == 1 && !entries[0].IsDirectory;
-            download.Enabled = any && _currentProfile is not null && _currentBucket is not null;
-            preview.Enabled = oneFile;
-            var capabilities = _currentProfile is null
-                ? null
-                : S3ProviderCapabilityRegistry.For(_currentProfile.ServiceType).Object;
-            _objectMenu.Items[0].Enabled = any;
-            _objectMenu.Items[1].Enabled = any;
-            _objectMenu.Items[2].Enabled = CanPasteFiles();
-            _objectMenu.Items[4].Enabled = any;
-            _objectMenu.Items[5].Enabled = any;
-            _objectMenu.Items[11].Enabled = oneFile && capabilities?.VersionOperations.Supported == true;
-            UpdateCdnContextCommandStates();
-        };
-    }
-
     private void BuildBucketContextMenu()
     {
         var open = ContextCommand("open-bucket", "打开 Bucket", UiIconKind.Bucket, async (_, _) => await OpenSelectedBucketAsync());
@@ -546,6 +501,12 @@ internal sealed partial class MainForm : Form
             await InSelectedBucketAsync(RefreshAsync));
         var create = ContextCommand("create-bucket", "新建 Bucket...", UiIconKind.Bucket, async (_, _) =>
             await InSelectedBucketAsync(CreateBucketAsync));
+        var createFolder = ContextCommand("create-folder", "新建文件夹...", UiIconKind.Folder, async (_, _) =>
+        {
+            if (_tree.SelectedNode?.Tag is BucketNodeTag selected)
+                await CreateFolderInAsync(selected.Profile, selected.Bucket, string.Empty);
+        });
+        createFolder.Name = "BucketCreateFolderContextMenu";
         var uploadFile = ContextCommand("upload-file", "上传文件...", UiIconKind.Upload, async (_, _) =>
             await InSelectedBucketAsync(UploadFilesAsync));
         var uploadFolder = ContextCommand("upload-folder", "上传文件夹...", UiIconKind.Folder, async (_, _) =>
@@ -587,6 +548,7 @@ internal sealed partial class MainForm : Form
             refresh,
             create,
             new ToolStripSeparator(),
+            createFolder,
             uploadFile,
             uploadFolder,
             downloadAll,
@@ -674,17 +636,7 @@ internal sealed partial class MainForm : Form
             if (args.Node is not null) await PersistGroupExpansionAsync(args.Node, false);
         };
 
-        _objects.MouseDown += (_, args) =>
-        {
-            if (args.Button != MouseButtons.Right) return;
-            var hit = _objects.HitTest(args.Location).Item;
-            if (hit is not null && !hit.Selected)
-            {
-                _objects.SelectedItems.Cast<ListViewItem>().ToList().ForEach(item => item.Selected = false);
-                hit.Selected = true;
-            }
-            _objectMenu.Show(_objects, args.Location);
-        };
+        _objects.MouseDown += ShowObjectContextMenu;
         _objects.ItemActivate += async (_, _) =>
         {
             if (_objects.SelectedItems.Count == 0) return;
@@ -2823,17 +2775,22 @@ internal sealed partial class MainForm : Form
             item.Selected = item.Tag is S3ObjectEntry;
     }
 
-    private void CopySelectedPaths()
+    private Task CopySelectedPathsAsync()
     {
-        if (!EnsureLocation()) return;
-        var values = SelectedEntries().Select(entry => new S3Location(_currentProfile!.Name, _currentBucket, entry.Key).ToString()).ToArray();
-        if (values.Length > 0) Clipboard.SetText(string.Join(Environment.NewLine, values));
+        if (!EnsureLocation()) return Task.CompletedTask;
+        return CopySelectedTextAsync("复制 S3 路径",
+            SelectedEntries().Select(entry => new S3Location(_currentProfile!.Name, _currentBucket, entry.Key).ToString()));
     }
 
-    private void CopySelectedKeys()
+    private Task CopySelectedKeysAsync() =>
+        CopySelectedTextAsync("复制对象键", SelectedEntries().Select(entry => entry.Key));
+
+    private Task CopySelectedTextAsync(string operation, IEnumerable<string> values)
     {
-        var values = SelectedEntries().Select(entry => entry.Key).ToArray();
-        if (values.Length > 0) Clipboard.SetText(string.Join(Environment.NewLine, values));
+        var text = string.Join(Environment.NewLine, values);
+        return text.Length == 0
+            ? Task.CompletedTask
+            : RunUiCommandAsync(operation, () => _clipboardWriter(text, CancellationToken.None));
     }
 
     private void CopySelectedUrls()

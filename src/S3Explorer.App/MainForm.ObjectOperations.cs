@@ -4,34 +4,44 @@ namespace S3Explorer.App;
 
 internal sealed partial class MainForm
 {
-    private async Task UploadFilesAsync()
-    {
-        if (!EnsureLocation()) return;
-        using var dialog = new OpenFileDialog { Multiselect = true, Title = "选择要上传的文件" };
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-            await UploadPathsAsync(dialog.FileNames);
-    }
+    private Task UploadFilesAsync() => UploadFilesAtAsync(_currentPrefix);
 
-    private async Task UploadFolderAsync()
-    {
-        if (!EnsureLocation()) return;
-        using var dialog = new FolderBrowserDialog { Description = "选择要递归上传的文件夹" };
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-            await UploadPathsAsync([dialog.SelectedPath]);
-    }
-
-    private async Task UploadPathsAsync(IEnumerable<string> paths)
-    {
-        try { await UploadPathsCoreAsync(paths); }
-        catch (OperationCanceledException) { _requestStatus.Text = "上传发现已取消"; }
-    }
-
-    private async Task UploadPathsCoreAsync(IEnumerable<string> paths)
+    private async Task UploadFilesAtAsync(string prefix)
     {
         if (!EnsureLocation()) return;
         var profile = _currentProfile!;
         var bucket = _currentBucket!;
-        var prefix = _currentPrefix;
+        using var dialog = new OpenFileDialog { Multiselect = true, Title = "选择要上传的文件" };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            await UploadPathsAtAsync(dialog.FileNames, profile, bucket, prefix);
+    }
+
+    private Task UploadFolderAsync() => UploadFolderAtAsync(_currentPrefix);
+
+    private async Task UploadFolderAtAsync(string prefix)
+    {
+        if (!EnsureLocation()) return;
+        var profile = _currentProfile!;
+        var bucket = _currentBucket!;
+        using var dialog = new FolderBrowserDialog { Description = "选择要递归上传的文件夹" };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            await UploadPathsAtAsync([dialog.SelectedPath], profile, bucket, prefix);
+    }
+
+    private async Task UploadPathsAsync(IEnumerable<string> paths)
+    {
+        if (EnsureLocation())
+            await UploadPathsAtAsync(paths, _currentProfile!, _currentBucket!, _currentPrefix);
+    }
+
+    private async Task UploadPathsAtAsync(IEnumerable<string> paths, ConnectionProfile profile, string bucket, string prefix)
+    {
+        try { await UploadPathsCoreAsync(paths, profile, bucket, prefix); }
+        catch (OperationCanceledException) { _requestStatus.Text = "上传发现已取消"; }
+    }
+
+    private async Task UploadPathsCoreAsync(IEnumerable<string> paths, ConnectionProfile profile, string bucket, string prefix)
+    {
         var policy = DefaultTransferConflictPolicy;
         var allocated = new HashSet<string>(StringComparer.Ordinal);
         var skippedFiles = 0;
@@ -358,9 +368,14 @@ internal sealed partial class MainForm
         SetTransferVisibility(true);
     }
 
-    private async Task CreateFolderAsync()
+    private Task CreateFolderAsync() => CreateFolderAtAsync(_currentPrefix);
+
+    private Task CreateFolderAtAsync(string prefix) =>
+        EnsureLocation() ? CreateFolderInAsync(_currentProfile!, _currentBucket!, prefix) : Task.CompletedTask;
+
+    private async Task CreateFolderInAsync(ConnectionProfile profile, string bucket, string prefix)
     {
-        if (!EnsureLocation()) return;
+        var location = new S3Location(profile.Name, bucket, prefix).ToString();
         var name = PromptDialog.Show(this, "新建文件夹", "文件夹名称：");
         if (string.IsNullOrEmpty(name)) return;
         if (name.Any(char.IsControl))
@@ -368,14 +383,18 @@ internal sealed partial class MainForm
             MessageBox.Show(this, "文件夹名称无效。", "新建文件夹", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+
+        var key = S3Path.FolderMarker(prefix, name);
         try
         {
-            await _storage.CreateFolderAsync(_currentProfile!, _currentBucket!, S3Path.FolderMarker(_currentPrefix, name), CancellationToken.None);
-            await RefreshAsync();
+            await _storage.CreateFolderAsync(profile, bucket, key, CancellationToken.None);
+            if (_currentProfile?.Id == profile.Id && _currentBucket == bucket && _currentPrefix == prefix)
+                await RefreshAsync();
+            _requestStatus.Text = $"已新建文件夹：{new S3Location(profile.Name, bucket, key)}";
         }
         catch (Exception exception)
         {
-            ErrorDialog.ShowException(this, "创建失败", "新建虚拟目录", exception, CurrentLocationText());
+            ErrorDialog.ShowException(this, "创建失败", "新建虚拟目录", exception, location);
         }
     }
 
@@ -448,15 +467,19 @@ internal sealed partial class MainForm
         finally { SetIdle(); }
     }
 
-    private async Task PasteObjectClipboardAsync()
+    private Task PasteObjectClipboardAsync() => PasteObjectClipboardAtAsync(_currentPrefix);
+
+    private async Task PasteObjectClipboardAtAsync(string prefix)
     {
         if (!EnsureLocation()) return;
+        var profile = _currentProfile!;
+        var bucket = _currentBucket!;
         await RunUiCommandAsync("粘贴文件", async () =>
         {
             if (OwnsObjectClipboard())
             {
                 if (_objectClipboard is null || !EnsureClipboardProfile()) return;
-                await QueueObjectTransferAsync(_objectClipboard, _currentBucket!, _currentPrefix, ObjectConflictPolicy.Ask);
+                await QueueObjectTransferAsync(_objectClipboard, bucket, prefix, ObjectConflictPolicy.Ask, profile);
                 return;
             }
             // Never interpret text/URLs or stale in-memory object selections as files.
@@ -467,7 +490,7 @@ internal sealed partial class MainForm
                 throw new InvalidOperationException("剪贴板项目过多，请分批上传。");
             if (paths.Any(path => !Path.IsPathFullyQualified(path) || (!File.Exists(path) && !Directory.Exists(path))))
                 throw new IOException("剪贴板中有文件或目录已不存在或无法访问，请重新复制。");
-            await UploadPathsAsync(paths);
+            await UploadPathsAtAsync(paths, profile, bucket, prefix);
         });
     }
 
