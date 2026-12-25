@@ -55,6 +55,7 @@ public sealed record TransferFailureInfo(
     string? RequestId = null,
     bool Retryable = false)
 {
+    public bool RequiresReview { get; init; }
     public string SafeMessage => SensitiveDataRedactor.Redact(Message);
 }
 
@@ -100,6 +101,9 @@ public sealed record DownloadCheckpoint(
 
 public sealed record MultipartPartCheckpoint(int PartNumber, string ETag, long Size)
 {
+    // Present only for locally uploaded parts. Legacy checkpoints have no content proof.
+    public string? SourceSha256 { get; init; }
+
     public void Validate()
     {
         if (PartNumber is < 1 or > 10_000)
@@ -282,8 +286,10 @@ public sealed record TransferBatchRecord
         if (FolderSyncJobId == Guid.Empty || FolderSyncExecutionId == Guid.Empty)
             throw new ArgumentException("文件夹同步任务 ID 和执行 ID 不能为空。");
         if (SkippedCount < 0) throw new ArgumentOutOfRangeException(nameof(SkippedCount));
-        if (TaskIds.Any(id => id == Guid.Empty) || TaskIds.Distinct().Count() != TaskIds.Count)
-            throw new ArgumentException("批次任务 ID 必须有效且唯一。", nameof(TaskIds));
+        var seen = new HashSet<Guid>(TaskIds.Count);
+        foreach (var id in TaskIds)
+            if (id == Guid.Empty || !seen.Add(id))
+                throw new ArgumentException("批次任务 ID 必须有效且唯一。", nameof(TaskIds));
     }
 }
 
@@ -293,26 +299,32 @@ public sealed record TransferStoreSnapshot
     public IReadOnlyList<TransferTaskRecord> Tasks { get; init; } = Array.Empty<TransferTaskRecord>();
     public IReadOnlyList<TransferBatchRecord> Batches { get; init; } = Array.Empty<TransferBatchRecord>();
 
-    public void Validate()
+    internal void ValidateSchemaVersion()
     {
         if (SchemaVersion is not (1 or 2)) throw new InvalidOperationException($"不支持的任务存储版本：{SchemaVersion}");
-        foreach (var task in Tasks) task.Validate();
-        foreach (var batch in Batches) batch.Validate();
-        if (Tasks.Select(task => task.Id).Distinct().Count() != Tasks.Count)
-            throw new InvalidOperationException("任务 ID 重复。");
-        if (Batches.Select(batch => batch.Id).Distinct().Count() != Batches.Count)
-            throw new InvalidOperationException("批次 ID 重复。");
+    }
 
-        var batchIds = Batches.Select(batch => batch.Id).ToHashSet();
-        foreach (var task in Tasks.Where(task => task.BatchId is not null))
+    public void Validate()
+    {
+        ValidateSchemaVersion();
+        var batchIds = new HashSet<Guid>(Batches.Count);
+        foreach (var batch in Batches)
         {
-            if (!batchIds.Contains(task.BatchId!.Value))
+            batch.Validate();
+            if (!batchIds.Add(batch.Id)) throw new InvalidOperationException("批次 ID 重复。");
+        }
+        var taskIds = new HashSet<Guid>(Tasks.Count);
+        foreach (var task in Tasks)
+        {
+            task.Validate();
+            if (!taskIds.Add(task.Id)) throw new InvalidOperationException("任务 ID 重复。");
+            if (task.BatchId is not { } batchId) continue;
+            if (!batchIds.Contains(batchId))
                 throw new InvalidOperationException($"任务引用了不存在的批次：{task.BatchId}");
             if (task.Kind is not (TransferTaskKind.FolderBatchItem or TransferTaskKind.ObjectTransfer))
                 throw new InvalidOperationException("批次子任务必须标记为 FolderBatchItem 或 ObjectTransfer。");
         }
 
-        var taskIds = Tasks.Select(task => task.Id).ToHashSet();
         foreach (var batch in Batches)
         {
             if (batch.TaskIds.Any(id => !taskIds.Contains(id)))
@@ -389,19 +401,63 @@ public static class TransferTaskStateMachine
         return updated;
     }
 
+    public static TransferFailureInfo CheckRemoteWriteRetry(TransferTaskRecord task, TransferFailureInfo failure)
+    {
+        if (!failure.Retryable)
+            return task.Direction is TransferDirection.Move or TransferDirection.DeleteRemote
+                ? failure with { RequiresReview = true }
+                : failure;
+        if (failure.HttpStatusCode == 429 ||
+            string.Equals(failure.ServiceCode, "SlowDown", StringComparison.OrdinalIgnoreCase))
+            return failure;
+
+        var unsafeReplay = task.Direction is TransferDirection.DeleteRemote or TransferDirection.Move ||
+            (task.Direction is TransferDirection.Upload or TransferDirection.Copy &&
+             task.ConflictPolicy == ObjectConflictPolicy.Overwrite);
+        if (!unsafeReplay) return failure;
+
+        // A partial upload has not reached CompleteMultipartUpload. A lost final
+        // response, however, is not evidence that a write or delete did not run.
+        if (task.MultipartCheckpoint is { CopyCompleted: false, CleanupPending: false, SourceLength: > 0 } part &&
+            part.CompletedParts is { } parts && parts.Sum(item => item.Size) < part.SourceLength)
+            return failure;
+        return failure with
+        {
+            Message = "远端写入结果未确认，请刷新核对源和目标后单独重试。" + failure.SafeMessage,
+            Retryable = false,
+            RequiresReview = true
+        };
+    }
+
     public static TransferStoreSnapshot RecoverInterrupted(TransferStoreSnapshot snapshot, DateTimeOffset now)
     {
         snapshot.Validate();
         return snapshot with
         {
-            Tasks = snapshot.Tasks.Select(task => task.State == TransferTaskState.Running
-                ? Transition(task, TransferTaskState.Interrupted, now)
-                : task.State == TransferTaskState.Cancelled && task.MultipartCheckpoint is { } checkpoint
-                    ? Transition(task, TransferTaskState.CleanupPending, now) with
+            Tasks = snapshot.Tasks.Select(task =>
+            {
+                if (task.State == TransferTaskState.Running)
+                    return Transition(task, TransferTaskState.Interrupted, now, new TransferFailureInfo(
+                        task.Direction == TransferDirection.Download
+                            ? "上次下载意外中断。继续时将重新核对远端对象和本地断点。"
+                            : "上次操作意外中断，结果未确认。请核对源和目标后再继续。"));
+                // Only an active automatic retry episode may be stopped here.
+                // Explicitly requested retries and legacy pending states retain their schedule.
+                if (task.State == TransferTaskState.RetryPending && task.RetryStartedAt is not null &&
+                    task.Failure is { } failure)
+                {
+                    var decision = CheckRemoteWriteRetry(task, failure);
+                    if (!decision.Retryable || decision.Category == TransferFailureCategory.Unknown)
+                        return Transition(task, TransferTaskState.Failed, now, decision with { Retryable = false })
+                            with { NextAttemptAt = null };
+                }
+                if (task.State == TransferTaskState.Cancelled && task.MultipartCheckpoint is { } checkpoint)
+                    return Transition(task, TransferTaskState.CleanupPending, now) with
                     {
                         MultipartCheckpoint = checkpoint with { CleanupPending = true }
-                    }
-                    : task).ToArray()
+                    };
+                return task;
+            }).ToArray()
         };
     }
 }

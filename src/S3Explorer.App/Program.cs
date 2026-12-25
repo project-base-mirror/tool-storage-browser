@@ -57,7 +57,8 @@ internal static class Program
             var profileStore = new ExplorerProfileStore(configurationStore);
             var cdnConfigurationStore = new ExplorerCdnConfigurationStore(configurationStore);
             var credentialStore = new ExplorerCredentialStore(configurationStore);
-            var storageService = new S3StorageService(new S3ClientFactory());
+            var credentialResolver = new AwsCredentialResolver();
+            var storageService = new S3StorageService(new S3ClientFactory(credentialResolver));
             var settingsStore = new AppSettingsStore(Path.Combine(dataRoot, "settings.json"));
             var permissionCheckHistoryStore = new PermissionCheckHistoryStore(
                 Path.Combine(dataRoot, "permission-check-history.json"));
@@ -78,7 +79,9 @@ internal static class Program
             var transferRuntime = new TransferRuntimeConfiguration();
             var transferExecutor = new S3TransferTaskExecutor(
                 profileStore,
-                storageService,
+                // The durable queue owns retry timing and attempts. Share the SSO
+                // session cache without multiplying each attempt by SDK retries.
+                new S3StorageService(new S3ClientFactory(credentialResolver) { DefaultMaxErrorRetry = 0 }),
                 transferRuntime,
                 cdnConfigurationStore,
                 logger);

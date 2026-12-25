@@ -11,6 +11,25 @@ internal sealed class S3TransferTaskExecutor(
 {
     public async Task ExecuteAsync(ITransferTaskExecutionContext context, CancellationToken cancellationToken)
     {
+        try
+        {
+            await ExecuteTransferAsync(context, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The queue's own cancellation must reach its pause/cancel handler.
+            // A cancelled SDK request without that signal is a request timeout.
+            var failure = exception is OperationCanceledException
+                ? new TransferFailureInfo("对象存储请求超时。", TransferFailureCategory.Timeout, Retryable: true)
+                : TransferFailureClassifier.Classify(exception);
+            var decision = TransferTaskStateMachine.CheckRemoteWriteRetry(context.Task, failure);
+            if (ReferenceEquals(failure, decision) && exception is not OperationCanceledException) throw;
+            throw new TransferExecutionException(decision, exception);
+        }
+    }
+
+    private async Task ExecuteTransferAsync(ITransferTaskExecutionContext context, CancellationToken cancellationToken)
+    {
         var task = context.Task;
         var profile = await ResolveProfileAsync(task, cancellationToken).ConfigureAwait(false);
         var transfer = runtime.CreateContext(context);

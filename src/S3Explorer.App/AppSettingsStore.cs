@@ -17,6 +17,7 @@ internal sealed record AppSettings
     public bool RememberLayout { get; init; } = true;
     public bool ConfirmDelete { get; init; } = true;
     public bool ConfirmOverwrite { get; init; } = true;
+    public bool RequireFullObjectChecksum { get; init; }
     public bool AutoConnectLastProfile { get; init; }
     public Guid? LastProfileId { get; init; }
     public bool CheckForUpdatesOnStartup { get; init; } = true;
@@ -25,6 +26,7 @@ internal sealed record AppSettings
     public string DefaultDownloadDirectory { get; init; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     public int ObjectPageSize { get; init; } = ObjectListingLimits.DefaultPageSize;
+    public int ListingTimeoutSeconds { get; init; }
     public int ObjectCacheLimit { get; init; } = ObjectListingLimits.DefaultCacheLimit;
     public int ConcurrentTransfers { get; init; } = 4;
     public int MultipartConcurrency { get; init; } = 4;
@@ -54,6 +56,7 @@ internal sealed record AppSettings
             DefaultDownloadDirectory = string.IsNullOrWhiteSpace(DefaultDownloadDirectory)
                 ? defaults.DefaultDownloadDirectory
                 : DefaultDownloadDirectory.Trim(),
+            ListingTimeoutSeconds = Math.Clamp(ListingTimeoutSeconds, 0, 3600),
             ObjectPageSize = Math.Clamp(
                 ObjectPageSize,
                 ObjectListingLimits.MinimumPageSize,

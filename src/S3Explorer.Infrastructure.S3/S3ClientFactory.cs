@@ -29,6 +29,7 @@ public sealed class S3ClientFactory
 {
     private readonly AwsCredentialResolver _credentialResolver;
     internal HttpClientFactory? HttpClientFactoryOverride { get; init; }
+    public int DefaultMaxErrorRetry { get; init; } = 3;
 
     public S3ClientFactory(AwsCredentialResolver? credentialResolver = null) =>
         _credentialResolver = credentialResolver ?? new AwsCredentialResolver();
@@ -73,7 +74,7 @@ public sealed class S3ClientFactory
             DisableHostPrefixInjection = forcePathStyle,
             UseHttp = endpoint.Scheme == Uri.UriSchemeHttp,
             Timeout = TimeSpan.FromSeconds(profile.RequestTimeoutSeconds),
-            MaxErrorRetry = 3,
+            MaxErrorRetry = DefaultMaxErrorRetry,
             // Only the SDK may follow/re-sign an allowed 307, after key safety
             // checks. HttpClient must never silently follow Location itself.
             AllowAutoRedirect = false,

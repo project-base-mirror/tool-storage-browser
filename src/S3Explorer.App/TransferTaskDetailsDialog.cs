@@ -111,19 +111,28 @@ internal static class TransferTaskDetailsFormatter
             .AppendLine($"更新时间：{LocalTime(task.UpdatedAt)}")
             .AppendLine($"完成时间：{LocalTime(task.CompletedAt)}");
 
+        if (task.State == TransferTaskState.RetryPending && task.NextAttemptAt is not null)
+            text.AppendLine($"下次重试：{LocalTime(task.NextAttemptAt)}");
+
         if (task.Failure is { } failure)
         {
             text.AppendLine()
-                .AppendLine("错误详情")
-                .AppendLine($"类别：{failure.Category}")
+                .AppendLine("错误详情");
+            if (failure.RequiresReview)
+                text.AppendLine("请核对操作结果。此任务不会自动重试，也不会随“重试全部失败”一起执行。");
+            text.AppendLine($"类别：{failure.Category}")
                 .AppendLine($"消息：{failure.SafeMessage}")
                 .AppendLine($"HTTP 状态：{Value(failure.HttpStatusCode)}")
                 .AppendLine($"服务代码：{Value(failure.ServiceCode)}")
                 .AppendLine($"Request ID：{Value(failure.RequestId)}")
-                .AppendLine($"可重试：{(failure.Retryable ? "是" : "否")}");
+                .AppendLine($"可重试：{(failure.Retryable ? "是" : "否")}")
+                .AppendLine($"建议：{(task.State == TransferTaskState.Interrupted
+                    ? "请核对源和目标，确认后可在传输队列中选择“继续”。"
+                    : ErrorDialog.SuggestFailure(failure))}");
         }
 
-        return text.ToString().TrimEnd();
+        // Paths, object keys and server-provided IDs can also contain signed URLs.
+        return SensitiveDataRedactor.Redact(text.ToString().TrimEnd());
     }
 
     private static string S3Uri(string profile, string bucket, string key) =>

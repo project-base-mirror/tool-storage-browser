@@ -414,6 +414,7 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
             var tasks = snapshot.Tasks.Select(task =>
             {
                 if (task.State != TransferTaskState.Failed ||
+                    task.Failure?.RequiresReview == true ||
                     reservations.Contains(task)) return task;
                 var retry = TransferTaskStateMachine.Transition(task, TransferTaskState.RetryPending, now);
                 retry = retry with { AttemptCount = 0, RetryStartedAt = null, Failure = null, NextAttemptAt = now, CompletedAt = null };
@@ -866,9 +867,12 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         }
     }
 
-    private static TransferFailureInfo RetryBudgetFailure(TransferFailureInfo? failure) => new(
-        "自动重试已达到 15 分钟时间预算，请手动重试。 " + failure?.Message,
-        failure?.Category ?? TransferFailureCategory.Timeout, Retryable: true);
+    private static TransferFailureInfo RetryBudgetFailure(TransferFailureInfo? failure) =>
+        (failure ?? new TransferFailureInfo("", TransferFailureCategory.Timeout)) with
+        {
+            Message = "自动重试已达到 15 分钟时间预算，请手动重试。 " + failure?.SafeMessage,
+            Retryable = true
+        };
 
     private async Task CompleteRunningAsync(
         Guid taskId,
@@ -920,17 +924,19 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var task = FindTask(_snapshot, taskId);
+            var index = FindTaskIndex(_snapshot, taskId);
+            var task = _snapshot.Tasks[index];
             if (task.State != TransferTaskState.Running) return;
             var bounded = Math.Clamp(transferredBytes, 0, task.TotalBytes);
-            var next = ReplaceTask(_snapshot, taskId, current => current with
+            var updated = task with
             {
                 TransferredBytes = bounded,
                 DownloadCheckpoint = downloadCheckpoint,
-                IntegritySummary = downloadCheckpoint is not null ? downloadCheckpoint.IntegritySummary : current.IntegritySummary,
+                IntegritySummary = downloadCheckpoint is not null ? downloadCheckpoint.IntegritySummary : task.IntegritySummary,
                 MultipartCheckpoint = multipartCheckpoint,
                 UpdatedAt = _clock()
-            });
+            };
+            var next = ReplaceTaskAt(_snapshot, index, updated);
             // Only progress is coalesced. New remote uploads / download identities must be
             // durable before the executor sends data; every state transition flushes the rest.
             var newIdentity = task.MultipartCheckpoint?.UploadId != multipartCheckpoint?.UploadId ||
@@ -953,7 +959,7 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
             {
                 // The executor has already flushed these bytes. A crash may replay at most
                 // the coalesced tail; it must never acknowledge bytes not yet on disk.
-                next.Tasks.First(item => item.Id == taskId).Validate();
+                updated.Validate();
                 _snapshot = next;
                 _pendingCheckpointBytes = pendingBytes;
             }
@@ -1072,14 +1078,14 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         Guid taskId,
         Func<TransferTaskRecord, TransferTaskRecord> update)
     {
-        var found = false;
-        var tasks = snapshot.Tasks.Select(task =>
-        {
-            if (task.Id != taskId) return task;
-            found = true;
-            return update(task);
-        }).ToArray();
-        if (!found) throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+        var index = FindTaskIndex(snapshot, taskId);
+        return ReplaceTaskAt(snapshot, index, update(snapshot.Tasks[index]));
+    }
+
+    private static TransferStoreSnapshot ReplaceTaskAt(TransferStoreSnapshot snapshot, int index, TransferTaskRecord updated)
+    {
+        var tasks = snapshot.Tasks.ToArray();
+        tasks[index] = updated;
         return snapshot with { Tasks = tasks };
     }
 
@@ -1103,9 +1109,15 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         snapshot.Batches.FirstOrDefault(batch => batch.Id == batchId)
         ?? throw new KeyNotFoundException($"找不到传输批次：{batchId}");
 
+    private static int FindTaskIndex(TransferStoreSnapshot snapshot, Guid taskId)
+    {
+        for (var i = 0; i < snapshot.Tasks.Count; i++)
+            if (snapshot.Tasks[i].Id == taskId) return i;
+        throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+    }
+
     private static TransferTaskRecord FindTask(TransferStoreSnapshot snapshot, Guid taskId) =>
-        snapshot.Tasks.FirstOrDefault(task => task.Id == taskId)
-        ?? throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+        snapshot.Tasks[FindTaskIndex(snapshot, taskId)];
 
     private static bool IsActive(TransferTaskRecord task) =>
         task.State is TransferTaskState.Queued or TransferTaskState.Running or TransferTaskState.RetryPending;
@@ -1143,11 +1155,13 @@ public static class TransferFailureClassifier
             HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => TransferFailureCategory.Authorization,
             HttpRequestException { StatusCode: HttpStatusCode.NotFound } => TransferFailureCategory.NotFound,
             HttpRequestException { StatusCode: HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed } => TransferFailureCategory.Conflict,
+            HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout } => TransferFailureCategory.Timeout,
             HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => TransferFailureCategory.Service,
             HttpRequestException request when request.StatusCode is { } status && (int)status >= 500 =>
                 TransferFailureCategory.Service,
             HttpRequestException request when request.StatusCode is { } status && (int)status >= 400 =>
                 TransferFailureCategory.Validation,
+            HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => TransferFailureCategory.Validation,
             HttpRequestException => TransferFailureCategory.Network,
             SocketException => TransferFailureCategory.Network,
             IOException io when io.InnerException is SocketException => TransferFailureCategory.Network,
@@ -1158,11 +1172,14 @@ public static class TransferFailureClassifier
             OperationCanceledException => TransferFailureCategory.Cancelled,
             _ => TransferFailureCategory.Unknown
         };
-        var retryable = category is TransferFailureCategory.Network or TransferFailureCategory.Timeout or
-            TransferFailureCategory.Service or TransferFailureCategory.Unknown;
+        var responseStatus = (exception as HttpRequestException)?.StatusCode;
+        var retryable = category is TransferFailureCategory.Network or TransferFailureCategory.Timeout ||
+            responseStatus is HttpStatusCode.TooManyRequests or HttpStatusCode.InternalServerError or
+                HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable;
         return new TransferFailureInfo(
             SensitiveDataRedactor.Redact(exception.Message),
             category,
+            HttpStatusCode: (int?)responseStatus,
             Retryable: retryable);
     }
 }

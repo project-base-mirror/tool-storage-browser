@@ -23,6 +23,12 @@ public sealed record PagedObjectResult(
     string? ContinuationToken,
     bool HasMore);
 
+public enum DeleteIssueKind { Failed, Unconfirmed, NotSent }
+
+public sealed record DeleteIssue(string Key, DeleteIssueKind Kind, string Reason);
+
+public sealed record ObjectDeleteResult(IReadOnlyList<DeleteIssue> Issues, Exception? Error);
+
 public sealed record ObjectVersionEntry(
     string Key,
     string VersionId,
@@ -169,6 +175,7 @@ public interface IS3StorageService
     Task<MultipartCleanupResult> CleanupMultipartUploadsAsync(ConnectionProfile profile, IReadOnlyCollection<IncompleteMultipartUpload> uploads, CancellationToken cancellationToken);
     Task CreateFolderAsync(ConnectionProfile profile, string bucket, string folderKey, CancellationToken cancellationToken);
     Task DeleteObjectsAsync(ConnectionProfile profile, string bucket, IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
+    Task<ObjectDeleteResult> DeleteObjectsWithResultAsync(ConnectionProfile profile, string bucket, IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
     Task<bool> ObjectExistsAsync(ConnectionProfile profile, string bucket, string key, CancellationToken cancellationToken);
     Task CopyObjectAsync(ConnectionProfile profile, string sourceBucket, string sourceKey, string destinationBucket, string destinationKey, CancellationToken cancellationToken);
     /// <summary>Copies object bytes between independently authenticated connections, without deleting the source.</summary>

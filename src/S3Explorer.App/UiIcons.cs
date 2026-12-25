@@ -88,7 +88,7 @@ internal static class UiIcons
             "folder-sync" => UiIconKind.Sync,
             "settings" => UiIconKind.Settings,
             "logs" => UiIconKind.Log,
-            "diagnostics" or "report-issue" => UiIconKind.Diagnostics,
+            "diagnostics" or "export-diagnostics" or "report-issue" => UiIconKind.Diagnostics,
             "help" or "project-home" => UiIconKind.Help,
             "bucket-acl" or "bucket-policy" or "bucket-access-controls" or "metadata" or "presign" => UiIconKind.Info,
             _ => (UiIconKind?)null

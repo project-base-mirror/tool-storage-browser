@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Numerics;
 using System.Security.Cryptography;
 using Amazon.S3;
 using Amazon.S3.Model;
@@ -50,12 +52,22 @@ public sealed partial class S3StorageService
             FullObjectSha256 = full ? metadata.ChecksumSHA256 : null,
             FullObjectSha1 = full ? metadata.ChecksumSHA1 : null,
             FullObjectCrc32 = full ? metadata.ChecksumCRC32 : null,
+            FullObjectCrc32C = full ? metadata.ChecksumCRC32C : null,
+            FullObjectCrc64Nvme = full ? metadata.ChecksumCRC64NVME : null,
             IntegrityUnavailableReason = composite
                 ? "COMPOSITE 校验值不能作为完整文件哈希验证（仅验证长度与对象身份）"
-                : !string.IsNullOrWhiteSpace(metadata.ChecksumCRC64NVME) || !string.IsNullOrWhiteSpace(metadata.ChecksumCRC32C)
-                    ? "CRC32C/CRC64NVME 尚未启用应用级验证（仅验证长度与对象身份）"
-                    : "无受支持的完整对象 SHA-256/SHA-1/CRC32 校验值（仅验证长度与对象身份）"
+                : "无受支持的完整对象 SHA-256/SHA-1/CRC32/CRC32C/CRC64NVME 校验值（仅验证长度与对象身份）"
         };
+    }
+
+    private static (string? Value, string Algorithm) SelectDownloadChecksum(RemoteObjectIdentity remote)
+    {
+        if (!string.IsNullOrWhiteSpace(remote.FullObjectSha256)) return (remote.FullObjectSha256, "SHA-256");
+        if (!string.IsNullOrWhiteSpace(remote.FullObjectSha1)) return (remote.FullObjectSha1, "SHA-1");
+        if (!string.IsNullOrWhiteSpace(remote.FullObjectCrc64Nvme)) return (remote.FullObjectCrc64Nvme, "CRC64NVME");
+        if (!string.IsNullOrWhiteSpace(remote.FullObjectCrc32C)) return (remote.FullObjectCrc32C, "CRC32C");
+        if (!string.IsNullOrWhiteSpace(remote.FullObjectCrc32)) return (remote.FullObjectCrc32, "CRC32");
+        return (null, string.Empty);
     }
 
     private static async Task<string> VerifyDownloadBeforeCommitAsync(
@@ -79,23 +91,72 @@ public sealed partial class S3StorageService
     internal static async Task<string> VerifyFullObjectChecksumAsync(
         string temporaryPath, RemoteObjectIdentity remote, CancellationToken cancellationToken)
     {
-        var (expected, algorithm) = !string.IsNullOrWhiteSpace(remote.FullObjectSha256)
-            ? (remote.FullObjectSha256, "SHA-256")
-            : !string.IsNullOrWhiteSpace(remote.FullObjectSha1)
-                ? (remote.FullObjectSha1, "SHA-1") : (remote.FullObjectCrc32, "CRC32");
-        if (string.IsNullOrWhiteSpace(expected)) return remote.IntegrityUnavailableReason;
+        var (expected, algorithm) = SelectDownloadChecksum(remote);
+        if (expected is null) return remote.IntegrityUnavailableReason;
         await using var stream = new FileStream(temporaryPath, FileMode.Open, FileAccess.Read, FileShare.Read,
             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using HashAlgorithm hash = algorithm switch
+        var bytes = algorithm switch
         {
-            "SHA-256" => SHA256.Create(),
-            "SHA-1" => SHA1.Create(),
-            _ => new Amazon.Runtime.Internal.Util.Crc32Managed()
+            "SHA-256" => await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false),
+            "SHA-1" => await SHA1.HashDataAsync(stream, cancellationToken).ConfigureAwait(false),
+            "CRC32C" or "CRC64NVME" => await ComputeDownloadCrcAsync(stream, algorithm == "CRC64NVME", cancellationToken).ConfigureAwait(false),
+            _ => await ComputeCrc32Async(stream, cancellationToken).ConfigureAwait(false)
         };
-        var actual = Convert.ToBase64String(await hash.ComputeHashAsync(stream, cancellationToken).ConfigureAwait(false));
+        var actual = Convert.ToBase64String(bytes);
         if (!string.Equals(actual, expected, StringComparison.Ordinal))
             throw new TransferExecutionException(new TransferFailureInfo(
                 $"完整性校验失败：下载文件 {algorithm} 与服务端 FULL_OBJECT 校验值不符。", TransferFailureCategory.Validation, Retryable: false));
         return $"已验证 FULL_OBJECT {algorithm}";
+    }
+
+    private static async Task<byte[]> ComputeCrc32Async(Stream stream, CancellationToken cancellationToken)
+    {
+        using var hash = new Amazon.Runtime.Internal.Util.Crc32Managed();
+        return await hash.ComputeHashAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The AWS SDK's CRC32C and CRC64NVME implementations require the optional native CRT.
+    // Both use reflected input, all-ones initialization and a big-endian wire checksum.
+    private static async Task<byte[]> ComputeDownloadCrcAsync(Stream stream, bool nvme, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[128 * 1024];
+        var crc32 = uint.MaxValue;
+        var crc64 = ulong.MaxValue;
+        int count;
+        while ((count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+        {
+            if (nvme)
+            {
+                for (var i = 0; i < count; i++)
+                    crc64 = NvmeTable[(byte)(crc64 ^ buffer[i])] ^ (crc64 >> 8);
+            }
+            else
+            {
+                var i = 0;
+                for (; i + 8 <= count; i += 8)
+                    crc32 = BitOperations.Crc32C(crc32, BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(i)));
+                for (; i < count; i++) crc32 = BitOperations.Crc32C(crc32, buffer[i]);
+            }
+        }
+        var result = new byte[nvme ? 8 : 4];
+        if (nvme) BinaryPrimitives.WriteUInt64BigEndian(result, ~crc64);
+        else BinaryPrimitives.WriteUInt32BigEndian(result, ~crc32);
+        return result;
+    }
+
+    private static readonly ulong[] NvmeTable = CreateNvmeTable();
+
+    private static ulong[] CreateNvmeTable()
+    {
+        const ulong reflectedPolynomial = 0x9A6C9329AC4BC9B5UL;
+        var table = new ulong[256];
+        for (var i = 0; i < table.Length; i++)
+        {
+            var value = (ulong)i;
+            for (var bit = 0; bit < 8; bit++)
+                value = (value >> 1) ^ ((value & 1) != 0 ? reflectedPolynomial : 0);
+            table[i] = value;
+        }
+        return table;
     }
 }

@@ -8,7 +8,8 @@ public sealed class JsonTransferTaskStore : ITransferTaskStore, IRecoveryAwareSt
     private readonly DurableJsonFile _file;
     private readonly JsonSerializerOptions _options = new()
     {
-        WriteIndented = true,
+        IgnoreReadOnlyProperties = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
@@ -37,7 +38,9 @@ public sealed class JsonTransferTaskStore : ITransferTaskStore, IRecoveryAwareSt
     {
         // Older applications know only one connection per task. Do not let them silently
         // execute a cross-connection copy against the source account after a downgrade.
-        snapshot.Validate();
+        // Validate the incoming version before normalization. DurableJsonFile runs
+        // the full model checks both before writing and on the temporary file.
+        snapshot.ValidateSchemaVersion();
         snapshot = snapshot with { SchemaVersion = snapshot.Tasks.Any(task => task.IsCrossConnectionCopy) ? 2 : 1 };
         await _file.SaveAsync(snapshot, _options, static value => value.Validate(), cancellationToken)
             .ConfigureAwait(false);
