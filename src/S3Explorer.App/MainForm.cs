@@ -95,7 +95,8 @@ internal sealed partial class MainForm : Form
     private readonly List<FolderSnapshot> _recentFolders = [];
     private int _loadedPages;
     private CancellationTokenSource? _viewWork;
-    private bool _showingFolderPreview;
+    private BoundedObjectCache? _previewItems;
+    private bool _showingFolderPreview => _previewItems is not null;
     private bool _loadingObjectPage;
     private bool _folderRefreshPending;
     private bool _updatingObjectRows;
@@ -334,13 +335,23 @@ internal sealed partial class MainForm : Form
 
         var tools = new ToolStripMenuItem("工具(&T)");
         tools.DropDownItems.Add(Command("transfer-queue", "传输队列", (_, _) => SetTransferVisibility(true)));
-        tools.DropDownItems.Add(Command("failed-transfers", "失败任务", (_, _) => SetTransferVisibility(true)));
+        tools.DropDownItems.Add(Command("failed-transfers", "失败任务", (_, _) =>
+        {
+            SetTransferVisibility(true);
+            _transfers.ShowFailures();
+        }));
         tools.DropDownItems.Add(Command("multipart-uploads", "未完成的分片上传...", (_, _) => ShowIncompleteMultipartUploads()));
         tools.DropDownItems.Add(Command("folder-sync", "文件夹同步...", (_, _) => ShowFolderSync()));
         tools.DropDownItems.Add(new ToolStripSeparator());
         tools.DropDownItems.Add(Command("settings", "选项...", async (_, _) => await ShowSettingsAsync()));
         tools.DropDownItems.Add(Command("logs", "查看日志", (_, _) => OpenLog()));
-        tools.DropDownItems.Add(Command("clear-cache", "清理缓存", (_, _) => MessageBox.Show(this, "当前版本没有持久对象缓存。", "清理缓存")));
+        tools.DropDownItems.Add(Command("export-diagnostics", "导出诊断报告...", async (_, _) => await ExportDiagnosticsAsync()));
+        tools.DropDownItems.Add(Command("clear-cache", "清理目录缓存", (_, _) =>
+        {
+            var count = _recentFolders.Count;
+            _recentFolders.Clear();
+            _requestStatus.Text = $"已清除 {count} 个最近目录的缓存，当前列表保留";
+        }));
         tools.DropDownItems.Add(Command("diagnostics", "网络诊断", async (_, _) => await TestCurrentConnectionAsync()));
         tools.DropDownItems.Add(Command("check-updates", "检查更新...", async (_, _) => await CheckForUpdatesAsync(automatic: false)));
 
@@ -2076,7 +2087,7 @@ internal sealed partial class MainForm : Form
         _loadedItems = new(Math.Clamp(_settings.ObjectCacheLimit,
             ObjectListingLimits.MinimumCacheLimit, ObjectListingLimits.MaximumCacheLimit));
         _orderedObjects = [];
-        _showingFolderPreview = false;
+        _previewItems = null;
         _hasMore = _objectLimitReached = false;
         _continuationToken = null;
         _updatingObjectRows = true;
@@ -2108,6 +2119,11 @@ internal sealed partial class MainForm : Form
     {
         if (_currentProfile is null || _currentBucket is null) return;
 
+        var elapsed = Stopwatch.StartNew();
+        var requests = new Stopwatch();
+        var pagesReceived = 0;
+        var itemsReceived = 0;
+        var outcome = "Superseded";
         var reset = load != ObjectPageLoad.NextPage;
         var keepRows = load == ObjectPageLoad.TransferRefresh;
         var profile = _currentProfile;
@@ -2116,6 +2132,8 @@ internal sealed partial class MainForm : Form
         var continuationToken = reset ? null : _continuationToken;
         var pageSize = Math.Clamp(_settings.ObjectPageSize,
             ObjectListingLimits.MinimumPageSize, ObjectListingLimits.MaximumPageSize);
+        var timeoutSeconds = _settings.ListingTimeoutSeconds > 0
+            ? _settings.ListingTimeoutSeconds : profile.ConnectionTimeoutSeconds;
         var cancellationToken = reset
             ? _navigationCancellation.StartNew()
             : _navigationCancellation.CurrentOrStart();
@@ -2149,7 +2167,7 @@ internal sealed partial class MainForm : Form
                 _objects.ShowRows([], showParent: true, showMore: false, paged: _objects.VirtualMode);
             if (cached is not null)
             {
-                _showingFolderPreview = true;
+                _previewItems = cached.Items;
                 _loadedItems = cached.Items;
                 _loadedPages = cached.Pages;
                 _hasMore = cached.HasMore;
@@ -2198,18 +2216,19 @@ internal sealed partial class MainForm : Form
             if (!unchanged || hadMore != _hasMore || _objectLimitReached)
                 await ApplyFilterAndSortAsync(refreshPosition);
             if (revision != _navigationRevision) return;
-            if (_showingFolderPreview)
+            if (_showingFolderPreview && unchanged)
             {
-                _showingFolderPreview = false;
+                _previewItems = null;
                 UpdateObjectSelection();
             }
-            _logger.Info(
-                $"ListObjects profile={profile.Name} bucket={bucket} prefix={prefix} received={page.Items.Count} added={addResult.AddedCount} total={_loadedItems.Count} hasMore={_hasMore} limitReached={_objectLimitReached}");
+            outcome = "Success";
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
-            _logger.Error($"ListObjects failed bucket={bucket} prefix={prefix}", exception);
+            elapsed.Stop();
+            outcome = exception is TimeoutException ? "Timeout" : "Failed";
+            _logger.Error($"ListObjects #{revision} {outcome}", exception);
             if (revision != _navigationRevision) return;
             if (reset && !keepRows)
             {
@@ -2220,6 +2239,13 @@ internal sealed partial class MainForm : Form
         }
         finally
         {
+            elapsed.Stop();
+            if (outcome == "Superseded" && revision == _navigationRevision && cancellationToken.IsCancellationRequested)
+                outcome = "Cancelled";
+            var sample = new ListingSample(DateTimeOffset.UtcNow, revision, load.ToString(), outcome,
+                cached is not null, pagesReceived, itemsReceived, pageSize, timeoutSeconds,
+                Math.Round(requests.Elapsed.TotalMilliseconds, 2), Math.Round(elapsed.Elapsed.TotalMilliseconds, 2));
+            RememberSample(_listingSamples, sample);
             if (revision == _navigationRevision)
             {
                 if (cancellationToken.IsCancellationRequested && _showingFolderPreview)
@@ -2227,7 +2253,10 @@ internal sealed partial class MainForm : Form
                 _loadingObjectPage = false;
                 _cancelRequest.Visible = _objectOperations.Count > 0;
                 SetIdle();
+                if (outcome == "Cancelled") _requestStatus.Text = "已取消目录加载";
             }
+            if (outcome == "Success")
+                await Task.Run(() => _logger.Info($"ListObjects #{revision} {load} cached={sample.CacheHit} pages={sample.PagesReceived} received={sample.ItemsReceived} requestMs={sample.RequestMs} totalMs={sample.TotalMs}"));
         }
 
         async Task<(PagedObjectResult Page, int Count, bool Truncated)> RequestPagesAsync(int limit)
@@ -2253,23 +2282,25 @@ internal sealed partial class MainForm : Form
 
         async Task<PagedObjectResult> RequestPageAsync(string? cursor)
         {
-            var seconds = _settings.ListingTimeoutSeconds > 0
-                ? _settings.ListingTimeoutSeconds : profile.ConnectionTimeoutSeconds;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+            deadline.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
             var token = deadline.Token;
+            requests.Start();
             try
             {
                 var result = await Task.Run(() => browser is null
                     ? _storage.ListObjectsAsync(profile, bucket, prefix, cursor, pageSize, token)
                     : browser.ListObjectsAsync(bucket, prefix, cursor, pageSize, token), token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
+                pagesReceived++;
+                itemsReceived += result.Items.Count;
                 return result;
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
             {
-                throw new TimeoutException($"目录请求超过 {seconds} 秒。可在设置的“对象列表”中调整单页浏览超时。", ex);
+                throw new TimeoutException($"目录请求超过 {timeoutSeconds} 秒。可在设置的“对象列表”中调整单页浏览超时。", ex);
             }
+            finally { requests.Stop(); }
         }
     }
 
@@ -2288,6 +2319,7 @@ internal sealed partial class MainForm : Form
     private async Task ApplyFilterAndSortAsync(ObjectListView.Position? restore = null)
     {
         if (_currentBucket is null || _objects.ShowingSummary) return;
+        var started = Stopwatch.GetTimestamp();
         _viewWork?.Cancel();
         var revision = ++_viewRevision;
         var query = _search.Text.Trim();
@@ -2308,11 +2340,16 @@ internal sealed partial class MainForm : Form
         _orderedObjects = result.Ordered;
         _objectOrder = order;
 
+        var sorted = Stopwatch.GetTimestamp();
+        var preview = ReferenceEquals(_previewItems, _loadedItems);
         _updatingObjectRows = true;
         try
         {
             _objects.ShowRows(result.Visible, _currentPrefix.Length > 0, _hasMore, paged);
             if (restore is not null) _objects.RestorePosition(restore);
+            // A newer sort or search can supersede the initial refresh. Keep the
+            // old preview read-only until the replacement rows actually arrive.
+            if (!preview) _previewItems = null;
         }
         finally { _updatingObjectRows = false; }
 
@@ -2322,6 +2359,10 @@ internal sealed partial class MainForm : Form
                 ? $"已显示 {_loadedItems.Count:N0} 个对象，还有更多"
                 : $"{_loadedItems.Count:N0} 个对象";
         UpdateObjectSelection();
+        RememberSample(_viewSamples, new ViewSample(DateTimeOffset.UtcNow, _navigationRevision,
+            preview, query.Length > 0, _objects.VirtualMode, result.Ordered.Length, result.Visible.Length,
+            Math.Round(Stopwatch.GetElapsedTime(started, sorted).TotalMilliseconds, 2),
+            Math.Round(Stopwatch.GetElapsedTime(sorted).TotalMilliseconds, 2)));
 
         (S3ObjectEntry[] Ordered, S3ObjectEntry[] Visible) BuildView()
         {

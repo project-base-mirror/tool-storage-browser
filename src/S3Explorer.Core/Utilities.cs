@@ -24,17 +24,21 @@ public static class FileSizeFormatter
 
 public static partial class SensitiveDataRedactor
 {
-    [GeneratedRegex(@"(?i)(secret(?:access)?key|sessiontoken|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|web[_-]?identity[_-]?token|external[_-]?id|client[_-]?secret|device[_-]?code|user[_-]?code)\s*[:=]\s*([^\s,;]+)")]
+    [GeneratedRegex("""(?i)(authorization)["']*[ \t]*[:=][^\r\n]*""")]
+    private static partial Regex AuthorizationPattern();
+
+    [GeneratedRegex("""(?i)(secret(?:[_-]?access)?[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|web[_-]?identity[_-]?token|external[_-]?id|client[_-]?secret|device[_-]?code|user[_-]?code)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s,;&]+)""")]
     private static partial Regex SensitivePattern();
 
-    [GeneratedRegex(@"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)")]
+    [GeneratedRegex(@"(?i)(X-(?:Amz|Oss|Cos)-(?:Signature|Credential|Security-Token)|OSSAccessKeyId|Signature|q-signature|q-ak|security-token)=([^&\s]+)")]
     private static partial Regex QueryPattern();
 
     public static string Redact(string? value)
     {
         if (string.IsNullOrEmpty(value))
             return string.Empty;
-        var result = SensitivePattern().Replace(value, "$1=***");
+        var result = AuthorizationPattern().Replace(value, "$1=***");
+        result = SensitivePattern().Replace(result, "$1=***");
         return QueryPattern().Replace(result, "$1=***");
     }
 }

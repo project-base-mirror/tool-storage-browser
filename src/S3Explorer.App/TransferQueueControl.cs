@@ -99,6 +99,12 @@ internal sealed class TransferQueueControl : UserControl
     public event EventHandler<TransferFinishedEventArgs>? TransferFinished;
 
     public TransferStoreSnapshot Snapshot => _queue.Snapshot;
+
+    public void ShowFailures()
+    {
+        _tabs.SelectedTab = (TabPage)_failed.Parent!;
+        _failed.Focus();
+    }
     public int ActiveCount => _queue.ActiveCount;
     public double UploadBytesPerSecond => CurrentSpeed(TransferDirection.Upload);
     public double DownloadBytesPerSecond => CurrentSpeed(TransferDirection.Download);
