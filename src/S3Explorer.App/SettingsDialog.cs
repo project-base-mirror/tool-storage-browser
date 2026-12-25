@@ -17,6 +17,7 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _keepRunningInTray = new() { Name = "KeepRunningInTray", Text = "关闭或最小化主窗口时驻留系统托盘", AutoSize = true };
     private readonly CheckBox _showTrayNotifications = new() { Name = "ShowTrayTransferNotifications", Text = "在托盘显示传输完成或失败通知", AutoSize = true };
     private readonly TextBox _download = new();
+    private readonly NumericUpDown _listingTimeout = new() { Minimum = 0, Maximum = 3600 };
     private readonly NumericUpDown _pageSize = new()
     {
         Minimum = ObjectListingLimits.MinimumPageSize,
@@ -92,6 +93,7 @@ internal sealed class SettingsDialog : Form
             ShowTrayTransferNotifications = _showTrayNotifications.Checked,
             DefaultDownloadDirectory = _download.Text.Trim(),
             ObjectPageSize = (int)_pageSize.Value,
+            ListingTimeoutSeconds = (int)_listingTimeout.Value,
             ObjectCacheLimit = (int)_cacheLimit.Value,
             ConcurrentTransfers = (int)_files.Value,
             MultipartConcurrency = (int)_parts.Value,
@@ -120,6 +122,7 @@ internal sealed class SettingsDialog : Form
         _keepRunningInTray.CheckedChanged += (_, _) =>
             _showTrayNotifications.Enabled = _keepRunningInTray.Checked;
         _download.Text = settings.DefaultDownloadDirectory;
+        _listingTimeout.Value = settings.ListingTimeoutSeconds;
         _pageSize.Value = Math.Clamp(
             settings.ObjectPageSize,
             ObjectListingLimits.MinimumPageSize,
@@ -176,9 +179,10 @@ internal sealed class SettingsDialog : Form
         var row = 0;
         AddNumber(table, ref row, "每页请求对象数：", _pageSize);
         AddNumber(table, ref row, "内存缓存对象上限：", _cacheLimit);
+        AddNumber(table, ref row, "单页浏览超时（秒）：", _listingTimeout);
         table.Controls.Add(new Label
         {
-            Text = "达到缓存上限后停止加载，并在状态栏显示提示。最大可配置为 1,000,000。",
+            Text = "单页浏览超时包含重试，0 表示使用账户的连接超时。文件传输仍使用账户的请求超时。\r\n\r\n达到缓存上限后停止加载，并在状态栏显示提示。最大可配置为 1,000,000。",
             AutoSize = true,
             MaximumSize = new Size(560, 0),
             Margin = new Padding(3, 14, 3, 3)

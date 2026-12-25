@@ -82,6 +82,8 @@ internal sealed partial class MainForm : Form
     private readonly ToolStripStatusLabel _objectStatus = new("0 个对象");
     private readonly ToolStripStatusLabel _selectionStatus = new("已选择 0 个");
     private readonly ToolStripStatusLabel _requestStatus = new("空闲") { Spring = true, TextAlign = ContentAlignment.MiddleRight };
+    private readonly ToolStripStatusLabel _cancelRequest = new("取消 (Esc)") { IsLink = true, Visible = false };
+    private readonly List<CancellationTokenSource> _objectOperations = [];
     private readonly ToolStripStatusLabel _uploadSpeed = new("↑ 0 B/s");
     private readonly ToolStripStatusLabel _downloadSpeed = new("↓ 0 B/s");
     private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 300 };
@@ -634,6 +636,7 @@ internal sealed partial class MainForm : Form
             new ToolStripStatusLabel("|"),
             _selectionStatus,
             _requestStatus,
+            _cancelRequest,
             _uploadSpeed,
             _downloadSpeed
         ]);
@@ -643,6 +646,7 @@ internal sealed partial class MainForm : Form
 
     private void WireEvents()
     {
+        _cancelRequest.Click += (_, _) => CancelCurrentRequest();
         WireAccountTreeEvents();
         _tree.MouseDown += (_, args) =>
         {
@@ -795,7 +799,12 @@ internal sealed partial class MainForm : Form
         {
             if (args.Control && args.KeyCode == Keys.L) { _address.Focus(); _address.SelectAll(); args.Handled = true; }
             else if (args.Control && args.KeyCode == Keys.F) { _search.Focus(); _search.SelectAll(); args.Handled = true; }
-            else if (args.KeyCode == Keys.Escape) _objects.SelectedIndices.Clear();
+            else if (args.KeyCode == Keys.Escape)
+            {
+                if (_cancelRequest.Available) CancelCurrentRequest();
+                else _objects.SelectedIndices.Clear();
+                args.SuppressKeyPress = true;
+            }
             else if (args.KeyCode == Keys.F5) { args.Handled = true; await RefreshAsync(); }
         };
     }
@@ -1852,6 +1861,7 @@ internal sealed partial class MainForm : Form
     private async Task LoadBucketsAsync(ConnectionProfile profile, TreeNode profileNode)
     {
         _loadingObjectPage = false;
+        _cancelRequest.Visible = true;
         _folderRefreshPending = false;
         if (_showingFolderPreview) ClearObjectListing();
         _recentFolders.Clear();
@@ -1953,6 +1963,7 @@ internal sealed partial class MainForm : Form
             if (revision == _navigationRevision)
             {
                 SetIdle();
+                _cancelRequest.Visible = _objectOperations.Count > 0;
                 UpdateCommandStates();
             }
         }
@@ -2090,6 +2101,7 @@ internal sealed partial class MainForm : Form
 
         var revision = ++_navigationRevision;
         _loadingObjectPage = true;
+        _cancelRequest.Visible = true;
         PagedObjectResult? cached = null;
         try
         {
@@ -2101,8 +2113,7 @@ internal sealed partial class MainForm : Form
             }
 
             // Client construction and credential resolution can be synchronous.
-            var request = Task.Run(() => _storage.ListObjectsAsync(
-                profile, bucket, prefix, continuationToken, pageSize, cancellationToken), cancellationToken);
+            var request = RequestPageAsync();
             _requestStatus.Text = cached is null ? "正在加载对象..." : "已显示缓存，正在刷新...";
             UseWaitCursor = false;
             if (load == ObjectPageLoad.Navigate && cached is null && prefix.Length > 0)
@@ -2174,8 +2185,31 @@ internal sealed partial class MainForm : Form
         {
             if (revision == _navigationRevision)
             {
+                if (cancellationToken.IsCancellationRequested && _showingFolderPreview)
+                    ClearObjectListing();
                 _loadingObjectPage = false;
+                _cancelRequest.Visible = _objectOperations.Count > 0;
                 SetIdle();
+            }
+        }
+
+        async Task<PagedObjectResult> RequestPageAsync()
+        {
+            var seconds = _settings.ListingTimeoutSeconds > 0
+                ? _settings.ListingTimeoutSeconds : profile.ConnectionTimeoutSeconds;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+            var token = deadline.Token;
+            try
+            {
+                var result = await Task.Run(() => _storage.ListObjectsAsync(
+                    profile, bucket, prefix, continuationToken, pageSize, token), token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException($"目录请求超过 {seconds} 秒。可在设置的“对象列表”中调整单页浏览超时。", ex);
             }
         }
     }
@@ -3097,9 +3131,30 @@ internal sealed partial class MainForm : Form
     private void CancelNavigation()
     {
         _loadingObjectPage = false;
+        _cancelRequest.Visible = _objectOperations.Count > 0;
         _viewRevision++;
         _navigationRevision++;
         _navigationCancellation.CancelCurrent();
+    }
+
+    private void CancelCurrentRequest()
+    {
+        if (_objectOperations.Count > 0) _objectOperations[^1].Cancel();
+        else _navigationCancellation.CancelCurrent();
+    }
+
+    private async Task RunObjectOperationAsync(Func<CancellationToken, Task> operation)
+    {
+        using var source = new CancellationTokenSource();
+        _objectOperations.Add(source);
+        _cancelRequest.Visible = true;
+        try { await operation(source.Token); }
+        catch (OperationCanceledException) when (source.IsCancellationRequested) { _requestStatus.Text = "操作已取消"; }
+        finally
+        {
+            _objectOperations.Remove(source);
+            _cancelRequest.Visible = _loadingObjectPage || _objectOperations.Count > 0;
+        }
     }
 
     private ToolStripMenuItem Command(string id, string text, EventHandler handler, Keys shortcut = Keys.None)
@@ -3260,6 +3315,7 @@ internal sealed partial class MainForm : Form
         try
         {
             CancelNavigation();
+            foreach (var operation in _objectOperations.ToArray()) operation.Cancel();
             _updateCancellation.Cancel();
             _speedTimer.Stop();
             _requestStatus.Text = closeAction switch

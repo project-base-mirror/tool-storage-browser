@@ -414,6 +414,7 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
             var tasks = snapshot.Tasks.Select(task =>
             {
                 if (task.State != TransferTaskState.Failed ||
+                    task.Failure?.RequiresReview == true ||
                     reservations.Contains(task)) return task;
                 var retry = TransferTaskStateMachine.Transition(task, TransferTaskState.RetryPending, now);
                 retry = retry with { AttemptCount = 0, RetryStartedAt = null, Failure = null, NextAttemptAt = now, CompletedAt = null };
@@ -866,9 +867,12 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         }
     }
 
-    private static TransferFailureInfo RetryBudgetFailure(TransferFailureInfo? failure) => new(
-        "自动重试已达到 15 分钟时间预算，请手动重试。 " + failure?.Message,
-        failure?.Category ?? TransferFailureCategory.Timeout, Retryable: true);
+    private static TransferFailureInfo RetryBudgetFailure(TransferFailureInfo? failure) =>
+        (failure ?? new TransferFailureInfo("", TransferFailureCategory.Timeout)) with
+        {
+            Message = "自动重试已达到 15 分钟时间预算，请手动重试。 " + failure?.SafeMessage,
+            Retryable = true
+        };
 
     private async Task CompleteRunningAsync(
         Guid taskId,
@@ -1143,11 +1147,13 @@ public static class TransferFailureClassifier
             HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => TransferFailureCategory.Authorization,
             HttpRequestException { StatusCode: HttpStatusCode.NotFound } => TransferFailureCategory.NotFound,
             HttpRequestException { StatusCode: HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed } => TransferFailureCategory.Conflict,
+            HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout } => TransferFailureCategory.Timeout,
             HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => TransferFailureCategory.Service,
             HttpRequestException request when request.StatusCode is { } status && (int)status >= 500 =>
                 TransferFailureCategory.Service,
             HttpRequestException request when request.StatusCode is { } status && (int)status >= 400 =>
                 TransferFailureCategory.Validation,
+            HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => TransferFailureCategory.Validation,
             HttpRequestException => TransferFailureCategory.Network,
             SocketException => TransferFailureCategory.Network,
             IOException io when io.InnerException is SocketException => TransferFailureCategory.Network,
@@ -1158,11 +1164,14 @@ public static class TransferFailureClassifier
             OperationCanceledException => TransferFailureCategory.Cancelled,
             _ => TransferFailureCategory.Unknown
         };
-        var retryable = category is TransferFailureCategory.Network or TransferFailureCategory.Timeout or
-            TransferFailureCategory.Service or TransferFailureCategory.Unknown;
+        var responseStatus = (exception as HttpRequestException)?.StatusCode;
+        var retryable = category is TransferFailureCategory.Network or TransferFailureCategory.Timeout ||
+            responseStatus is HttpStatusCode.TooManyRequests or HttpStatusCode.InternalServerError or
+                HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable;
         return new TransferFailureInfo(
             SensitiveDataRedactor.Redact(exception.Message),
             category,
+            HttpStatusCode: (int?)responseStatus,
             Retryable: retryable);
     }
 }

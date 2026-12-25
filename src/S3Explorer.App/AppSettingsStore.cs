@@ -26,6 +26,7 @@ internal sealed record AppSettings
     public string DefaultDownloadDirectory { get; init; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     public int ObjectPageSize { get; init; } = ObjectListingLimits.DefaultPageSize;
+    public int ListingTimeoutSeconds { get; init; }
     public int ObjectCacheLimit { get; init; } = ObjectListingLimits.DefaultCacheLimit;
     public int ConcurrentTransfers { get; init; } = 4;
     public int MultipartConcurrency { get; init; } = 4;
@@ -55,6 +56,7 @@ internal sealed record AppSettings
             DefaultDownloadDirectory = string.IsNullOrWhiteSpace(DefaultDownloadDirectory)
                 ? defaults.DefaultDownloadDirectory
                 : DefaultDownloadDirectory.Trim(),
+            ListingTimeoutSeconds = Math.Clamp(ListingTimeoutSeconds, 0, 3600),
             ObjectPageSize = Math.Clamp(
                 ObjectPageSize,
                 ObjectListingLimits.MinimumPageSize,

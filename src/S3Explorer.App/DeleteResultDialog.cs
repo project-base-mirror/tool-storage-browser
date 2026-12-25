@@ -33,7 +33,8 @@ internal sealed class DeleteResultDialog : Form
         };
         list.VirtualListSize = issues.Count;
         var close = new Button { Text = "关闭", AutoSize = true, DialogResult = DialogResult.Cancel };
-        var retry = new Button { Text = $"仅重试失败项 ({failed:N0})", AutoSize = true, Enabled = failed > 0 };
+        var canRetry = failed > 0 && error is not OperationCanceledException;
+        var retry = new Button { Text = $"仅重试失败项 ({failed:N0})", AutoSize = true, Enabled = canRetry };
         retry.Click += (_, _) =>
         {
             if (MessageBox.Show(this, $"{location}\n确认重新删除 {failed:N0} 个失败对象？请确认它们未被替换。",
@@ -53,7 +54,7 @@ internal sealed class DeleteResultDialog : Form
                     new { Status = Status(issue.Kind), issue.Key, issue.Reason }));
             }
             catch (Exception exception) { ErrorDialog.ShowException(this, "导出失败", "导出删除清单", exception); }
-            finally { export.Enabled = close.Enabled = true; retry.Enabled = failed > 0; }
+            finally { export.Enabled = close.Enabled = true; retry.Enabled = canRetry; }
         };
         var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
         footer.Controls.AddRange([close, retry, export]);

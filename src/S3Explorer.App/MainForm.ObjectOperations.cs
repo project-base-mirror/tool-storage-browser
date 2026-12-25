@@ -379,7 +379,9 @@ internal sealed partial class MainForm
         }
     }
 
-    private async Task DeleteSelectedAsync()
+    private Task DeleteSelectedAsync() => RunObjectOperationAsync(DeleteSelectionAsync);
+
+    private async Task DeleteSelectionAsync(CancellationToken token)
     {
         if (!EnsureLocation()) return;
         var selected = SelectedEntries();
@@ -395,12 +397,13 @@ internal sealed partial class MainForm
                 if (entry.IsDirectory)
                     keys.AddRange(await ObjectDeletionListing.ListKeysAsync(
                         entry.Key, _settings.ObjectCacheLimit,
-                        (token, ct) => _storage.ListObjectsForDeletionAsync(
-                            profile, bucket, entry.Key, token, _settings.ObjectPageSize, ct)));
+                        (cursor, ct) => _storage.ListObjectsForDeletionAsync(
+                            profile, bucket, entry.Key, cursor, _settings.ObjectPageSize, ct), token));
                 else
                     keys.Add(entry.Key);
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
             // Discovery must finish before any delete is sent. Invalid pagination,
@@ -419,7 +422,7 @@ internal sealed partial class MainForm
                 if (S3ProviderCapabilityRegistry.For(profile.ServiceType).Object.VersionOperations.Supported)
                 {
                     var state = await _storage.GetBucketVersioningAsync(
-                        profile, bucket, CancellationToken.None);
+                        profile, bucket, token);
                     versioningWarning = state == BucketVersioningState.Enabled
                         ? "当前 Bucket 已启用版本控制：本次普通删除将创建 Delete Marker，不会永久删除历史版本。"
                         : state == BucketVersioningState.Suspended
@@ -427,10 +430,12 @@ internal sealed partial class MainForm
                             : "当前 Bucket 未启用版本控制：删除通常不可撤销。";
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception exception)
             {
                 _logger.Error($"Versioning state check failed bucket={bucket}", exception);
             }
+            token.ThrowIfCancellationRequested();
             if (MessageBox.Show(this,
                     $"{location}\n将删除 {keys.Count:N0} 个对象。\n\n{versioningWarning}",
                     "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -440,11 +445,12 @@ internal sealed partial class MainForm
         var issues = new List<DeleteIssue>();
         do
         {
+            token.ThrowIfCancellationRequested();
             ObjectDeleteResult result;
             SetBusy($"正在删除 {pending.Length:N0} 个对象...");
             try
             {
-                result = await _storage.DeleteObjectsWithResultAsync(profile, bucket, pending, CancellationToken.None);
+                result = await _storage.DeleteObjectsWithResultAsync(profile, bucket, pending, token);
             }
             catch (Exception exception)
             {
@@ -454,6 +460,7 @@ internal sealed partial class MainForm
             finally { SetIdle(); }
             issues.RemoveAll(item => item.Kind == DeleteIssueKind.Failed);
             issues.AddRange(result.Issues);
+            if (_shutdownInProgress || _closing) return;
             if (result.Error is not null) _logger.Error($"DeleteObjects failed bucket={bucket}", result.Error);
             if (_currentProfile?.Id == profile.Id && _currentBucket == bucket)
                 await RefreshAsync();
@@ -464,6 +471,11 @@ internal sealed partial class MainForm
             }
             using var dialog = new DeleteResultDialog(location, keys.Count, issues, result.Error);
             if (dialog.ShowDialog(this) != DialogResult.Retry) return;
+            if (token.IsCancellationRequested)
+            {
+                _requestStatus.Text = "删除已中止，请核对剩余对象后重新选择";
+                return;
+            }
             pending = issues.Where(issue => issue.Kind == DeleteIssueKind.Failed).Select(issue => issue.Key).ToArray();
         }
         while (pending.Length > 0);
@@ -687,7 +699,9 @@ internal sealed partial class MainForm
         return valid;
     }
 
-    private async Task RenameSelectedAsync()
+    private Task RenameSelectedAsync() => RunObjectOperationAsync(RenameSelectionAsync);
+
+    private async Task RenameSelectionAsync(CancellationToken token)
     {
         if (!EnsureLocation()) return;
         var selected = SelectedEntries();
@@ -711,12 +725,19 @@ internal sealed partial class MainForm
         try
         {
             SetBusy("正在重命名（Copy + Delete）...");
-            await RenameObjectSafelyAsync(_storage, profile, bucket, entry.Key, targetKey, CancellationToken.None);
-            await RefreshAsync();
+            await RenameObjectSafelyAsync(_storage, profile, bucket, entry.Key, targetKey, token);
+            if (_currentProfile?.Id == profile.Id && _currentBucket == bucket) await RefreshAsync();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (_shutdownInProgress || _closing) return;
+            if (_currentProfile?.Id == profile.Id && _currentBucket == bucket) await RefreshAsync();
+            MessageBox.Show(this, $"重命名已中止，已完成的步骤不会回滚。请核对以下两个对象后再操作。\n{bucket}\n{entry.Key}\n{targetKey}",
+                "重命名结果待确认", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch (Exception exception)
         {
-            ErrorDialog.ShowException(this, "重命名失败", "Copy + Delete", exception, CurrentLocationText());
+            ErrorDialog.ShowException(this, "重命名失败", "Copy + Delete", exception, new S3Location(profile.Name, bucket, entry.Key).ToString());
         }
         finally { SetIdle(); }
     }
@@ -735,7 +756,9 @@ internal sealed partial class MainForm
         await storage.MoveObjectAsync(profile, bucket, sourceKey, bucket, targetKey, context, cancellationToken);
     }
 
-    private async Task ShowPropertiesAsync()
+    private Task ShowPropertiesAsync() => RunObjectOperationAsync(ReadPropertiesAsync);
+
+    private async Task ReadPropertiesAsync(CancellationToken token)
     {
         if (!EnsureLocation()) return;
         var selected = SelectedEntries();
@@ -744,6 +767,7 @@ internal sealed partial class MainForm
         var profile = _currentProfile!;
         var bucket = _currentBucket!;
         ObjectProperties properties;
+        var prefix = _currentPrefix;
         try
         {
             SetBusy("正在读取对象属性...");
@@ -751,17 +775,18 @@ internal sealed partial class MainForm
                 profile,
                 bucket,
                 entry.Key,
-                CancellationToken.None);
+                token);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
-            ErrorDialog.ShowException(this, "读取失败", "对象属性", exception, CurrentLocationText());
+            ErrorDialog.ShowException(this, "读取失败", "对象属性", exception, new S3Location(profile.Name, bucket, entry.Key).ToString());
             return;
         }
         finally { SetIdle(); }
 
         // Do not reopen a stale selection after navigation while HEAD was in flight.
-        if (_currentProfile?.Id != profile.Id || _currentBucket != bucket) return;
+        if (token.IsCancellationRequested || _currentProfile?.Id != profile.Id || _currentBucket != bucket || _currentPrefix != prefix) return;
         IReadOnlyList<CdnResolvedTarget> cdnTargets = [];
         try
         {
@@ -790,7 +815,9 @@ internal sealed partial class MainForm
         }
     }
 
-    private async Task EditBatchMetadataAsync()
+    private Task EditBatchMetadataAsync() => RunObjectOperationAsync(UpdateBatchMetadataAsync);
+
+    private async Task UpdateBatchMetadataAsync(CancellationToken token)
     {
         if (!EnsureLocation()) return;
         var selected = SelectedEntries().Where(entry => !entry.IsDirectory).ToArray();
@@ -819,19 +846,29 @@ internal sealed partial class MainForm
 
         var failures = new List<string>();
         var succeeded = 0;
+        string? unconfirmed = null;
         SetBusy($"正在更新 {selected.Length:N0} 个对象的 Header / Metadata...");
         try
         {
             foreach (var entry in selected)
             {
+                if (token.IsCancellationRequested) break;
+                var submitted = false;
                 try
                 {
                     var current = await _storage.GetObjectPropertiesAsync(
-                        profile, bucket, entry.Key, CancellationToken.None);
+                        profile, bucket, entry.Key, token);
                     var headers = dialog.ApplyTo(current);
+                    token.ThrowIfCancellationRequested();
+                    submitted = true;
                     await _storage.ReplaceObjectMetadataAsync(
-                        profile, current, headers, CancellationToken.None);
+                        profile, current, headers, token);
                     succeeded++;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    if (submitted) unconfirmed = entry.Key;
+                    break;
                 }
                 catch (Exception exception)
                 {
@@ -841,7 +878,15 @@ internal sealed partial class MainForm
         }
         finally { SetIdle(); }
 
-        if (failures.Count == 0)
+        if (_shutdownInProgress || _closing) return;
+        if (token.IsCancellationRequested)
+        {
+            var remaining = selected.Length - succeeded - failures.Count - (unconfirmed is null ? 0 : 1);
+            MessageBox.Show(this, $"已中止。成功 {succeeded:N0}，失败 {failures.Count:N0}，未执行 {remaining:N0}。" +
+                (unconfirmed is null ? "" : $"\n结果待核对：{unconfirmed}") + "\n" + string.Join("\n", failures.Take(10)),
+                "批量 Header / Metadata", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        else if (failures.Count == 0)
             MessageBox.Show(this, $"已更新 {succeeded:N0} 个对象。", "批量 Header / Metadata");
         else
             MessageBox.Show(

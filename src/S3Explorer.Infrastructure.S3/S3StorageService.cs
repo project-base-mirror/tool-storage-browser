@@ -485,6 +485,7 @@ public sealed partial class S3StorageService : IS3StorageService
                     "严格校验已停止下载。服务端未返回支持的 FULL_OBJECT 校验值，请检查对象校验信息和读取权限。",
                     TransferFailureCategory.Validation, Retryable: false));
 
+            EnsureDownloadSpace(temporaryPath, remote.Length, transferContext.DownloadCheckpoint is not null);
             temporaryPath = ResumableDownloadFile.ReserveTemporaryPath(localPath, transferContext.DownloadCheckpoint);
             ownsTemporaryPath = true;
             transferContext = transferContext with
@@ -656,6 +657,12 @@ public sealed partial class S3StorageService : IS3StorageService
                     DownloadCheckpoint = new DownloadCheckpoint(temporaryPath, 0, 0)
                 }, cancellationToken, onCommitted: ReleaseTemporaryPath).ConfigureAwait(false);
         }
+        catch (IOException exception) when (IsDownloadDiskFull(exception))
+        {
+            throw new TransferExecutionException(new TransferFailureInfo(
+                "下载写入失败，目标磁盘空间或用户配额不足。请释放空间后重试。",
+                TransferFailureCategory.LocalIo, Retryable: false), exception);
+        }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             throw ToTransferException(exception);
@@ -799,7 +806,8 @@ public sealed partial class S3StorageService : IS3StorageService
         try
         {
             foreach (var key in targets) MinioObjectKeyPolicy.Validate(profile.ServiceType, key);
-            using var client = _factory.Create(profile);
+            // Replaying an ambiguous delete can create another marker in a versioned bucket.
+            using var client = _factory.CreateResolved(profile, maxErrorRetry: 0).Client;
             var multi = S3CompatibilityPolicy.ShouldUseMultiObjectDelete(profile);
             foreach (var batch in targets.Chunk(1000))
             {
@@ -1513,6 +1521,16 @@ public sealed partial class S3StorageService : IS3StorageService
 
         if (exception is AmazonS3Exception s3)
         {
+            if (s3.StatusCode == 0 && s3.InnerException is { } cause)
+            {
+                var transport = TransferFailureClassifier.Classify(cause);
+                if (transport.Category is TransferFailureCategory.Network or TransferFailureCategory.Timeout)
+                    return new TransferExecutionException(transport with
+                    {
+                        ServiceCode = s3.ErrorCode,
+                        RequestId = s3.RequestId
+                    }, s3);
+            }
             var category = s3.StatusCode switch
             {
                 HttpStatusCode.Unauthorized => TransferFailureCategory.Authentication,
@@ -1525,12 +1543,15 @@ public sealed partial class S3StorageService : IS3StorageService
                 _ when (int)s3.StatusCode >= 500 => TransferFailureCategory.Service,
                 _ => TransferFailureCategory.Unknown
             };
-            var retryable =
-                category is TransferFailureCategory.Timeout or TransferFailureCategory.Service ||
-                string.Equals(s3.ErrorCode, "SlowDown", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(s3.ErrorCode, "RequestTimeout", StringComparison.OrdinalIgnoreCase);
+            var throttled = string.Equals(s3.ErrorCode, "SlowDown", StringComparison.OrdinalIgnoreCase);
+            if (throttled) category = TransferFailureCategory.Service;
+            if (string.Equals(s3.ErrorCode, "RequestTimeout", StringComparison.OrdinalIgnoreCase))
+                category = TransferFailureCategory.Timeout;
+            var retryable = category == TransferFailureCategory.Timeout || throttled ||
+                s3.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.InternalServerError or
+                    HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable;
             return new TransferExecutionException(new TransferFailureInfo(
-                s3.Message,
+                SensitiveDataRedactor.Redact(s3.Message),
                 category,
                 (int)s3.StatusCode,
                 s3.ErrorCode,

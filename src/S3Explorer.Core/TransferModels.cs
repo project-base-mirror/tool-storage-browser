@@ -55,6 +55,7 @@ public sealed record TransferFailureInfo(
     string? RequestId = null,
     bool Retryable = false)
 {
+    public bool RequiresReview { get; init; }
     public string SafeMessage => SensitiveDataRedactor.Redact(Message);
 }
 
@@ -392,19 +393,63 @@ public static class TransferTaskStateMachine
         return updated;
     }
 
+    public static TransferFailureInfo CheckRemoteWriteRetry(TransferTaskRecord task, TransferFailureInfo failure)
+    {
+        if (!failure.Retryable)
+            return task.Direction is TransferDirection.Move or TransferDirection.DeleteRemote
+                ? failure with { RequiresReview = true }
+                : failure;
+        if (failure.HttpStatusCode == 429 ||
+            string.Equals(failure.ServiceCode, "SlowDown", StringComparison.OrdinalIgnoreCase))
+            return failure;
+
+        var unsafeReplay = task.Direction is TransferDirection.DeleteRemote or TransferDirection.Move ||
+            (task.Direction is TransferDirection.Upload or TransferDirection.Copy &&
+             task.ConflictPolicy == ObjectConflictPolicy.Overwrite);
+        if (!unsafeReplay) return failure;
+
+        // A partial upload has not reached CompleteMultipartUpload. A lost final
+        // response, however, is not evidence that a write or delete did not run.
+        if (task.MultipartCheckpoint is { CopyCompleted: false, CleanupPending: false, SourceLength: > 0 } part &&
+            part.CompletedParts is { } parts && parts.Sum(item => item.Size) < part.SourceLength)
+            return failure;
+        return failure with
+        {
+            Message = "远端写入结果未确认，请刷新核对源和目标后单独重试。" + failure.SafeMessage,
+            Retryable = false,
+            RequiresReview = true
+        };
+    }
+
     public static TransferStoreSnapshot RecoverInterrupted(TransferStoreSnapshot snapshot, DateTimeOffset now)
     {
         snapshot.Validate();
         return snapshot with
         {
-            Tasks = snapshot.Tasks.Select(task => task.State == TransferTaskState.Running
-                ? Transition(task, TransferTaskState.Interrupted, now)
-                : task.State == TransferTaskState.Cancelled && task.MultipartCheckpoint is { } checkpoint
-                    ? Transition(task, TransferTaskState.CleanupPending, now) with
+            Tasks = snapshot.Tasks.Select(task =>
+            {
+                if (task.State == TransferTaskState.Running)
+                    return Transition(task, TransferTaskState.Interrupted, now, new TransferFailureInfo(
+                        task.Direction == TransferDirection.Download
+                            ? "上次下载意外中断。继续时将重新核对远端对象和本地断点。"
+                            : "上次操作意外中断，结果未确认。请核对源和目标后再继续。"));
+                // Only an active automatic retry episode may be stopped here.
+                // Explicitly requested retries and legacy pending states retain their schedule.
+                if (task.State == TransferTaskState.RetryPending && task.RetryStartedAt is not null &&
+                    task.Failure is { } failure)
+                {
+                    var decision = CheckRemoteWriteRetry(task, failure);
+                    if (!decision.Retryable || decision.Category == TransferFailureCategory.Unknown)
+                        return Transition(task, TransferTaskState.Failed, now, decision with { Retryable = false })
+                            with { NextAttemptAt = null };
+                }
+                if (task.State == TransferTaskState.Cancelled && task.MultipartCheckpoint is { } checkpoint)
+                    return Transition(task, TransferTaskState.CleanupPending, now) with
                     {
                         MultipartCheckpoint = checkpoint with { CleanupPending = true }
-                    }
-                    : task).ToArray()
+                    };
+                return task;
+            }).ToArray()
         };
     }
 }
