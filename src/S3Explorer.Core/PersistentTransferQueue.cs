@@ -924,17 +924,19 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var task = FindTask(_snapshot, taskId);
+            var index = FindTaskIndex(_snapshot, taskId);
+            var task = _snapshot.Tasks[index];
             if (task.State != TransferTaskState.Running) return;
             var bounded = Math.Clamp(transferredBytes, 0, task.TotalBytes);
-            var next = ReplaceTask(_snapshot, taskId, current => current with
+            var updated = task with
             {
                 TransferredBytes = bounded,
                 DownloadCheckpoint = downloadCheckpoint,
-                IntegritySummary = downloadCheckpoint is not null ? downloadCheckpoint.IntegritySummary : current.IntegritySummary,
+                IntegritySummary = downloadCheckpoint is not null ? downloadCheckpoint.IntegritySummary : task.IntegritySummary,
                 MultipartCheckpoint = multipartCheckpoint,
                 UpdatedAt = _clock()
-            });
+            };
+            var next = ReplaceTaskAt(_snapshot, index, updated);
             // Only progress is coalesced. New remote uploads / download identities must be
             // durable before the executor sends data; every state transition flushes the rest.
             var newIdentity = task.MultipartCheckpoint?.UploadId != multipartCheckpoint?.UploadId ||
@@ -957,7 +959,7 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
             {
                 // The executor has already flushed these bytes. A crash may replay at most
                 // the coalesced tail; it must never acknowledge bytes not yet on disk.
-                next.Tasks.First(item => item.Id == taskId).Validate();
+                updated.Validate();
                 _snapshot = next;
                 _pendingCheckpointBytes = pendingBytes;
             }
@@ -1076,14 +1078,14 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         Guid taskId,
         Func<TransferTaskRecord, TransferTaskRecord> update)
     {
-        var found = false;
-        var tasks = snapshot.Tasks.Select(task =>
-        {
-            if (task.Id != taskId) return task;
-            found = true;
-            return update(task);
-        }).ToArray();
-        if (!found) throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+        var index = FindTaskIndex(snapshot, taskId);
+        return ReplaceTaskAt(snapshot, index, update(snapshot.Tasks[index]));
+    }
+
+    private static TransferStoreSnapshot ReplaceTaskAt(TransferStoreSnapshot snapshot, int index, TransferTaskRecord updated)
+    {
+        var tasks = snapshot.Tasks.ToArray();
+        tasks[index] = updated;
         return snapshot with { Tasks = tasks };
     }
 
@@ -1107,9 +1109,15 @@ public sealed class PersistentTransferQueue : IAsyncDisposable
         snapshot.Batches.FirstOrDefault(batch => batch.Id == batchId)
         ?? throw new KeyNotFoundException($"找不到传输批次：{batchId}");
 
+    private static int FindTaskIndex(TransferStoreSnapshot snapshot, Guid taskId)
+    {
+        for (var i = 0; i < snapshot.Tasks.Count; i++)
+            if (snapshot.Tasks[i].Id == taskId) return i;
+        throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+    }
+
     private static TransferTaskRecord FindTask(TransferStoreSnapshot snapshot, Guid taskId) =>
-        snapshot.Tasks.FirstOrDefault(task => task.Id == taskId)
-        ?? throw new KeyNotFoundException($"找不到传输任务：{taskId}");
+        snapshot.Tasks[FindTaskIndex(snapshot, taskId)];
 
     private static bool IsActive(TransferTaskRecord task) =>
         task.State is TransferTaskState.Queued or TransferTaskState.Running or TransferTaskState.RetryPending;

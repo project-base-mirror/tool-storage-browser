@@ -147,6 +147,14 @@ public sealed partial class S3StorageService : IS3StorageService
         CancellationToken cancellationToken)
     {
         using var client = _factory.Create(profile);
+        return await ListObjectsCoreAsync(client, bucket, prefix, continuationToken, pageSize, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<PagedObjectResult> ListObjectsCoreAsync(
+        IAmazonS3 client, string bucket, string prefix, string? continuationToken, int pageSize,
+        CancellationToken cancellationToken)
+    {
         var response = await client.ListObjectsV2Async(new ListObjectsV2Request
         {
             BucketName = bucket,

@@ -16,6 +16,33 @@ internal sealed partial class MainForm
 
         public bool ShowingSummary => !VirtualMode && Items.Count > 0 && Items[0].Tag is null;
 
+        public sealed record Position(ObjectEntryIdentity? Top, ObjectEntryIdentity? Focus, ObjectEntryIdentity[] Selected);
+
+        public Position CapturePosition() => new(Items.Count > 0 ? Identity(TopItem?.Tag) : null, Identity(FocusedItem?.Tag),
+            SelectedIndices.Cast<int>().Select(index => Identity(TagAt(index))).OfType<ObjectEntryIdentity>().ToArray());
+
+        private static ObjectEntryIdentity? Identity(object? tag) => tag is S3ObjectEntry entry
+            ? new(entry.Key, entry.IsDirectory) : null;
+
+        public void RestorePosition(Position position)
+        {
+            var selected = position.Selected.ToHashSet();
+            var focus = position.Focus;
+            var top = position.Top;
+            BeginUpdate();
+            try
+            {
+                for (var i = 0; i < Items.Count && (top is not null || focus is not null || selected.Count != 0); i++)
+                {
+                    if (Identity(TagAt(i)) is not { } key) continue;
+                    if (selected.Remove(key)) SelectedIndices.Add(i);
+                    if (focus == key) { Items[i].Focused = true; focus = null; }
+                    if (top == key) { TopItem = Items[i]; top = null; }
+                }
+            }
+            finally { EndUpdate(); }
+        }
+
         public object? TagAt(int index)
         {
             if (!VirtualMode) return Items[index].Tag;

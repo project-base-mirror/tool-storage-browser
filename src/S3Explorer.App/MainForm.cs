@@ -89,8 +89,12 @@ internal sealed partial class MainForm : Form
     private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 300 };
     private readonly System.Windows.Forms.Timer _speedTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _trayNotificationTimer = new() { Interval = 750 };
-    private readonly BoundedObjectCache _loadedItems = new(ObjectListingLimits.DefaultCacheLimit);
-    private readonly List<(string Prefix, PagedObjectResult Page)> _recentFolders = [];
+    private BoundedObjectCache _loadedItems = new(ObjectListingLimits.DefaultCacheLimit);
+    private sealed record FolderSnapshot(string Prefix, BoundedObjectCache Items, int Pages,
+        bool HasMore, bool LimitReached, ObjectListView.Position Position);
+    private readonly List<FolderSnapshot> _recentFolders = [];
+    private int _loadedPages;
+    private CancellationTokenSource? _viewWork;
     private bool _showingFolderPreview;
     private bool _loadingObjectPage;
     private bool _folderRefreshPending;
@@ -171,6 +175,8 @@ internal sealed partial class MainForm : Form
         _clipboardWriter = clipboardWriter ?? ClipboardTextWriter.SetTextAsync;
         Disposed += (_, _) =>
         {
+            _viewWork?.Cancel();
+            CloseFolderBrowser();
             DisposeFileClipboard();
             _cdnCopyCancellation?.Cancel();
             _updateCancellation.Cancel();
@@ -755,6 +761,7 @@ internal sealed partial class MainForm : Form
         };
         _search.TextChanged += (_, _) =>
         {
+            _viewWork?.Cancel();
             _searchTimer.Stop();
             _searchTimer.Start();
         };
@@ -944,8 +951,9 @@ internal sealed partial class MainForm : Form
             {
                 if (!SameConnectionSettings(_currentProfile, latest))
                 {
+                    CloseFolderBrowser();
                     _recentFolders.Clear();
-                    if (_loadingObjectPage)
+                    if (_currentBucket is not null)
                     {
                         CancelNavigation();
                         ClearObjectListing();
@@ -1860,6 +1868,7 @@ internal sealed partial class MainForm : Form
 
     private async Task LoadBucketsAsync(ConnectionProfile profile, TreeNode profileNode)
     {
+        CloseFolderBrowser();
         _loadingObjectPage = false;
         _cancelRequest.Visible = true;
         _folderRefreshPending = false;
@@ -1972,6 +1981,7 @@ internal sealed partial class MainForm : Form
     private void Disconnect()
     {
         CancelNavigation();
+        CloseFolderBrowser();
         _currentProfile = null;
         _currentBucket = null;
         _currentPrefix = string.Empty;
@@ -2035,6 +2045,15 @@ internal sealed partial class MainForm : Form
     {
         if (_currentProfile is null || !SameConnectionSettings(_currentProfile, profile) || _currentBucket != bucket)
             _recentFolders.Clear();
+        else if (_loadedPages > 0 && !_folderRefreshPending && !_showingFolderPreview)
+        {
+            // Hand off the existing collection without copying the objects on the UI thread.
+            _recentFolders.RemoveAll(folder => folder.Prefix == _currentPrefix);
+            _recentFolders.Insert(0, new(_currentPrefix, _loadedItems, _loadedPages,
+                _hasMore, _objectLimitReached, _objects.CapturePosition()));
+            while (_recentFolders.Count > 8 || _recentFolders.Sum(folder => folder.Items.Count) > _loadedItems.Limit)
+                _recentFolders.RemoveAt(_recentFolders.Count - 1);
+        }
         _currentProfile = profile;
         _currentBucket = bucket;
         _currentPrefix = prefix;
@@ -2049,10 +2068,12 @@ internal sealed partial class MainForm : Form
 
     private void ClearObjectListing()
     {
+        _viewWork?.Cancel();
         _viewRevision++;
         _searchTimer.Stop();
         _folderRefreshPending = false;
-        _loadedItems.Reset(Math.Clamp(_settings.ObjectCacheLimit,
+        _loadedPages = 0;
+        _loadedItems = new(Math.Clamp(_settings.ObjectCacheLimit,
             ObjectListingLimits.MinimumCacheLimit, ObjectListingLimits.MaximumCacheLimit));
         _orderedObjects = [];
         _showingFolderPreview = false;
@@ -2102,18 +2123,26 @@ internal sealed partial class MainForm : Form
         var revision = ++_navigationRevision;
         _loadingObjectPage = true;
         _cancelRequest.Visible = true;
-        PagedObjectResult? cached = null;
+        FolderSnapshot? cached = null;
+        var refreshPosition = load == ObjectPageLoad.Refresh && _loadedPages > 0 ? _objects.CapturePosition() : null;
+        var desiredPages = reset ? Math.Max(1, _loadedPages) : 1;
+        var browser = GetFolderBrowser(profile);
+        BoundedObjectCache? refreshed = null;
         try
         {
             if (load is ObjectPageLoad.Navigate or ObjectPageLoad.Refresh)
             {
                 if (load == ObjectPageLoad.Refresh) _recentFolders.Clear();
-                else cached = _recentFolders.FirstOrDefault(folder => folder.Prefix == prefix).Page;
+                else
+                {
+                    cached = _recentFolders.FirstOrDefault(folder => folder.Prefix == prefix);
+                    desiredPages = cached?.Pages ?? 1;
+                }
                 ClearObjectListing();
             }
 
             // Client construction and credential resolution can be synchronous.
-            var request = RequestPageAsync();
+            var request = RequestPagesAsync(_loadedItems.Limit);
             _requestStatus.Text = cached is null ? "正在加载对象..." : "已显示缓存，正在刷新...";
             UseWaitCursor = false;
             if (load == ObjectPageLoad.Navigate && cached is null && prefix.Length > 0)
@@ -2121,12 +2150,14 @@ internal sealed partial class MainForm : Form
             if (cached is not null)
             {
                 _showingFolderPreview = true;
-                _loadedItems.AddRange(cached.Items);
-                _hasMore = cached.HasMore && !_loadedItems.LimitReached && !string.IsNullOrEmpty(cached.ContinuationToken);
-                await ApplyFilterAndSortAsync();
+                _loadedItems = cached.Items;
+                _loadedPages = cached.Pages;
+                _hasMore = cached.HasMore;
+                _objectLimitReached = cached.LimitReached;
+                await ApplyFilterAndSortAsync(cached.Position);
             }
 
-            var page = await request;
+            var (page, pagesRead, truncated) = await request;
             if (revision != _navigationRevision ||
                 cancellationToken.IsCancellationRequested ||
                 _currentProfile?.Id != profile.Id ||
@@ -2136,36 +2167,42 @@ internal sealed partial class MainForm : Form
                 return;
             }
 
-            var unchanged = (cached is not null || keepRows) && _loadedItems.Items.SequenceEqual(page.Items);
+            if (page.HasMore && (string.IsNullOrEmpty(page.ContinuationToken) || page.ContinuationToken == continuationToken))
+                throw new InvalidOperationException("目录分页令牌无效，无法继续加载，请刷新目录。");
+            var displayed = _loadedItems.Items;
+            var unchanged = (cached is not null || keepRows) && displayed.Count == page.Items.Count &&
+                (displayed.Count <= pageSize
+                    ? displayed.SequenceEqual(page.Items)
+                    : await Task.Run(() => displayed.SequenceEqual(page.Items), cancellationToken));
+            if (revision != _navigationRevision || cancellationToken.IsCancellationRequested) return;
             if (reset)
             {
-                _showingFolderPreview = false;
-                if (!unchanged && (cached is not null || keepRows))
+                if (!unchanged && (cached is not null || keepRows || refreshed is not null))
                 {
-                    _loadedItems.Clear();
+                    _loadedItems = refreshed ?? new(_loadedItems.Limit);
                     _orderedObjects = [];
                 }
-                // Only keep first pages in this bucket. Every visit still fetches a fresh page.
                 _recentFolders.RemoveAll(folder => folder.Prefix == prefix);
-                _recentFolders.Insert(0, (prefix, page));
-                var capacity = Math.Min(8, _loadedItems.Limit / pageSize);
-                if (_recentFolders.Count > capacity)
-                    _recentFolders.RemoveRange(capacity, _recentFolders.Count - capacity);
+                _loadedPages = pagesRead;
             }
-            var addResult = unchanged
+            else _loadedPages++;
+            var addResult = unchanged || refreshed is not null
                 ? new ObjectCacheAddResult(_loadedItems.Count, false)
                 : _loadedItems.AddRange(page.Items);
             var hadMore = _hasMore;
-            _objectLimitReached = addResult.Truncated || (_loadedItems.LimitReached && page.HasMore);
+            _objectLimitReached = truncated || addResult.Truncated || (_loadedItems.LimitReached && page.HasMore);
             _hasMore = page.HasMore &&
                 !_objectLimitReached &&
                 !string.IsNullOrEmpty(page.ContinuationToken);
             _continuationToken = _hasMore ? page.ContinuationToken : null;
-            if (unchanged && hadMore == _hasMore && !_objectLimitReached)
-                UpdateObjectSelection();
-            else
-                await ApplyFilterAndSortAsync();
+            if (!unchanged || hadMore != _hasMore || _objectLimitReached)
+                await ApplyFilterAndSortAsync(refreshPosition);
             if (revision != _navigationRevision) return;
+            if (_showingFolderPreview)
+            {
+                _showingFolderPreview = false;
+                UpdateObjectSelection();
+            }
             _logger.Info(
                 $"ListObjects profile={profile.Name} bucket={bucket} prefix={prefix} received={page.Items.Count} added={addResult.AddedCount} total={_loadedItems.Count} hasMore={_hasMore} limitReached={_objectLimitReached}");
         }
@@ -2193,7 +2230,28 @@ internal sealed partial class MainForm : Form
             }
         }
 
-        async Task<PagedObjectResult> RequestPageAsync()
+        async Task<(PagedObjectResult Page, int Count, bool Truncated)> RequestPagesAsync(int limit)
+        {
+            var page = await RequestPageAsync(continuationToken).ConfigureAwait(false);
+            if (desiredPages == 1 || !page.HasMore) return (page, 1, false);
+            // Refresh the same loaded window, using only cursors from the fresh listing.
+            var entries = new BoundedObjectCache(limit);
+            var added = entries.AddRange(page.Items);
+            var cursors = new HashSet<string>(StringComparer.Ordinal);
+            var count = 1;
+            while (count < desiredPages && page.HasMore && !entries.LimitReached)
+            {
+                if (string.IsNullOrEmpty(page.ContinuationToken) || !cursors.Add(page.ContinuationToken))
+                    throw new InvalidOperationException("目录分页令牌缺失或重复，已停止刷新。");
+                page = await RequestPageAsync(page.ContinuationToken).ConfigureAwait(false);
+                added = entries.AddRange(page.Items);
+                count++;
+            }
+            refreshed = entries;
+            return (page with { Items = entries.Items }, count, added.Truncated);
+        }
+
+        async Task<PagedObjectResult> RequestPageAsync(string? cursor)
         {
             var seconds = _settings.ListingTimeoutSeconds > 0
                 ? _settings.ListingTimeoutSeconds : profile.ConnectionTimeoutSeconds;
@@ -2202,8 +2260,9 @@ internal sealed partial class MainForm : Form
             var token = deadline.Token;
             try
             {
-                var result = await Task.Run(() => _storage.ListObjectsAsync(
-                    profile, bucket, prefix, continuationToken, pageSize, token), token).ConfigureAwait(false);
+                var result = await Task.Run(() => browser is null
+                    ? _storage.ListObjectsAsync(profile, bucket, prefix, cursor, pageSize, token)
+                    : browser.ListObjectsAsync(bucket, prefix, cursor, pageSize, token), token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 return result;
             }
@@ -2226,18 +2285,25 @@ internal sealed partial class MainForm : Form
         return parent;
     }
 
-    private async Task ApplyFilterAndSortAsync()
+    private async Task ApplyFilterAndSortAsync(ObjectListView.Position? restore = null)
     {
         if (_currentBucket is null || _objects.ShowingSummary) return;
+        _viewWork?.Cancel();
         var revision = ++_viewRevision;
         var query = _search.Text.Trim();
         var order = (Column: _sortColumn, Ascending: _sortAscending);
         var previous = _objectOrder == order ? _orderedObjects : [];
         var added = _loadedItems.Items.Skip(previous.Length).ToArray();
         var paged = _hasMore || _loadedItems.Count > ObjectListingLimits.MaximumPageSize;
-        var result = _loadedItems.Count > ObjectListingLimits.MaximumPageSize
-            ? await Task.Run(BuildView)
-            : BuildView();
+        using var work = _loadedItems.Count > ObjectListingLimits.MaximumPageSize ? new CancellationTokenSource() : null;
+        _viewWork = work;
+        var token = work?.Token ?? CancellationToken.None;
+        (S3ObjectEntry[] Ordered, S3ObjectEntry[] Visible) result;
+        try { result = work is null ? BuildView() : await Task.Run(BuildView, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        // Array.Sort wraps exceptions from the comparison delegate.
+        catch (InvalidOperationException ex) when (token.IsCancellationRequested && ex.InnerException is OperationCanceledException) { return; }
+        finally { if (_viewWork == work) _viewWork = null; }
         if (revision != _viewRevision) return;
         _orderedObjects = result.Ordered;
         _objectOrder = order;
@@ -2246,6 +2312,7 @@ internal sealed partial class MainForm : Form
         try
         {
             _objects.ShowRows(result.Visible, _currentPrefix.Length > 0, _hasMore, paged);
+            if (restore is not null) _objects.RestorePosition(restore);
         }
         finally { _updatingObjectRows = false; }
 
@@ -2258,17 +2325,20 @@ internal sealed partial class MainForm : Form
 
         (S3ObjectEntry[] Ordered, S3ObjectEntry[] Visible) BuildView()
         {
-            var ordered = MergeObjectPage(previous, added, order.Column, order.Ascending);
+            var ordered = MergeObjectPage(previous, added, order.Column, order.Ascending, token);
             var visible = query.Length == 0 ? ordered : ordered.Where(item =>
-                item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.Key.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                FileSizeFormatter.Format(item.Size).Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+            {
+                token.ThrowIfCancellationRequested();
+                return item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    item.Key.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    FileSizeFormatter.Format(item.Size).Contains(query, StringComparison.OrdinalIgnoreCase);
+            }).ToArray();
             return (ordered, visible);
         }
     }
 
     private static S3ObjectEntry[] MergeObjectPage(
-        S3ObjectEntry[] previous, S3ObjectEntry[] added, int column, bool ascending)
+        S3ObjectEntry[] previous, S3ObjectEntry[] added, int column, bool ascending, CancellationToken token)
     {
         if (added.Length == 0) return previous;
         // S3 pages normally arrive in directory/name order. Sort only an unordered
@@ -2293,6 +2363,7 @@ internal sealed partial class MainForm : Form
 
         int Compare(S3ObjectEntry x, S3ObjectEntry y)
         {
+            token.ThrowIfCancellationRequested();
             if (x.IsDirectory != y.IsDirectory) return x.IsDirectory ? -1 : 1;
             if (!ascending) (x, y) = (y, x);
             return column switch
@@ -3130,6 +3201,7 @@ internal sealed partial class MainForm : Form
 
     private void CancelNavigation()
     {
+        _viewWork?.Cancel();
         _loadingObjectPage = false;
         _cancelRequest.Visible = _objectOperations.Count > 0;
         _viewRevision++;

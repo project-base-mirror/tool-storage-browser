@@ -286,8 +286,10 @@ public sealed record TransferBatchRecord
         if (FolderSyncJobId == Guid.Empty || FolderSyncExecutionId == Guid.Empty)
             throw new ArgumentException("文件夹同步任务 ID 和执行 ID 不能为空。");
         if (SkippedCount < 0) throw new ArgumentOutOfRangeException(nameof(SkippedCount));
-        if (TaskIds.Any(id => id == Guid.Empty) || TaskIds.Distinct().Count() != TaskIds.Count)
-            throw new ArgumentException("批次任务 ID 必须有效且唯一。", nameof(TaskIds));
+        var seen = new HashSet<Guid>(TaskIds.Count);
+        foreach (var id in TaskIds)
+            if (id == Guid.Empty || !seen.Add(id))
+                throw new ArgumentException("批次任务 ID 必须有效且唯一。", nameof(TaskIds));
     }
 }
 
@@ -297,26 +299,32 @@ public sealed record TransferStoreSnapshot
     public IReadOnlyList<TransferTaskRecord> Tasks { get; init; } = Array.Empty<TransferTaskRecord>();
     public IReadOnlyList<TransferBatchRecord> Batches { get; init; } = Array.Empty<TransferBatchRecord>();
 
-    public void Validate()
+    internal void ValidateSchemaVersion()
     {
         if (SchemaVersion is not (1 or 2)) throw new InvalidOperationException($"不支持的任务存储版本：{SchemaVersion}");
-        foreach (var task in Tasks) task.Validate();
-        foreach (var batch in Batches) batch.Validate();
-        if (Tasks.Select(task => task.Id).Distinct().Count() != Tasks.Count)
-            throw new InvalidOperationException("任务 ID 重复。");
-        if (Batches.Select(batch => batch.Id).Distinct().Count() != Batches.Count)
-            throw new InvalidOperationException("批次 ID 重复。");
+    }
 
-        var batchIds = Batches.Select(batch => batch.Id).ToHashSet();
-        foreach (var task in Tasks.Where(task => task.BatchId is not null))
+    public void Validate()
+    {
+        ValidateSchemaVersion();
+        var batchIds = new HashSet<Guid>(Batches.Count);
+        foreach (var batch in Batches)
         {
-            if (!batchIds.Contains(task.BatchId!.Value))
+            batch.Validate();
+            if (!batchIds.Add(batch.Id)) throw new InvalidOperationException("批次 ID 重复。");
+        }
+        var taskIds = new HashSet<Guid>(Tasks.Count);
+        foreach (var task in Tasks)
+        {
+            task.Validate();
+            if (!taskIds.Add(task.Id)) throw new InvalidOperationException("任务 ID 重复。");
+            if (task.BatchId is not { } batchId) continue;
+            if (!batchIds.Contains(batchId))
                 throw new InvalidOperationException($"任务引用了不存在的批次：{task.BatchId}");
             if (task.Kind is not (TransferTaskKind.FolderBatchItem or TransferTaskKind.ObjectTransfer))
                 throw new InvalidOperationException("批次子任务必须标记为 FolderBatchItem 或 ObjectTransfer。");
         }
 
-        var taskIds = Tasks.Select(task => task.Id).ToHashSet();
         foreach (var batch in Batches)
         {
             if (batch.TaskIds.Any(id => !taskIds.Contains(id)))

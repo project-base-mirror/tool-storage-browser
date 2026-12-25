@@ -59,7 +59,7 @@ internal sealed class TransferQueueControl : UserControl
     private readonly ConcurrentDictionary<Guid, TransferProgress> _pendingProgress = new();
     private readonly ConcurrentDictionary<Guid, ProgressSample> _progress = new();
     private readonly object _attemptSync = new();
-    private readonly Dictionary<Guid, int> _observedAttempts = [];
+    private readonly Dictionary<Guid, (int Attempt, int Index)> _observedAttempts = [];
     private readonly Dictionary<Guid, TransferTaskState> _knownStates = [];
     private readonly Dictionary<Guid, int> _knownAttempts = [];
     private TransferBatchSummary[] _batchRows = [];
@@ -68,8 +68,6 @@ internal sealed class TransferQueueControl : UserControl
     private int _retryBaseDelaySeconds = 2;
     private bool _initializing;
     private bool _viewsDirty;
-    private readonly Dictionary<ListView, TransferTaskRecord[]> _listRows = [];
-    private readonly HashSet<ListView> _dirtyLists = [];
     private readonly Dictionary<Guid, TransferTaskRecord> _displayTasks = [];
     private readonly Dictionary<Guid, int> _batchIndices = [];
     private readonly Dictionary<Guid, long> _batchContributions = [];
@@ -93,7 +91,7 @@ internal sealed class TransferQueueControl : UserControl
                 _viewsDirty = false;
                 RefreshViews(_queue.Snapshot);
             }
-            else RefreshSelectedList();
+            else RefreshSelectedList(_queue.Snapshot);
         };
     }
 
@@ -109,12 +107,16 @@ internal sealed class TransferQueueControl : UserControl
     {
         _initializing = true;
         await _queue.InitializeAsync(cancellationToken);
-        foreach (var task in _queue.Snapshot.Tasks)
+        var tasks = _queue.Snapshot.Tasks;
+        lock (_attemptSync)
         {
-            _knownStates[task.Id] = task.State;
-            _knownAttempts[task.Id] = task.AttemptCount;
-            lock (_attemptSync)
-                _observedAttempts.TryAdd(task.Id, task.AttemptCount);
+            for (var i = 0; i < tasks.Count; i++)
+            {
+                var task = tasks[i];
+                _knownStates[task.Id] = task.State;
+                _knownAttempts[task.Id] = task.AttemptCount;
+                _observedAttempts.TryAdd(task.Id, (task.AttemptCount, i));
+            }
         }
         _initializing = false;
         RefreshViews(_queue.Snapshot);
@@ -504,118 +506,121 @@ internal sealed class TransferQueueControl : UserControl
     {
         if (Volatile.Read(ref _disposeStarted) != 0)
             return;
-        // Observe attempt changes synchronously, before PumpAsync starts the executor. The UI
-        // callback can be delayed while progress is already arriving on the worker thread.
-        lock (_attemptSync)
+        if (args.ChangedTaskId is null)
         {
-            if (Volatile.Read(ref _disposeStarted) != 0)
-                return;
-            var currentSnapshot = _queue.Snapshot;
-            if (args.ChangedTaskId is { } changedId)
+            lock (_attemptSync)
             {
-                var changed = currentSnapshot.Tasks.FirstOrDefault(task => task.Id == changedId);
-                if (changed is not null && ObserveAttempt(changed.Id, changed.AttemptCount))
-                    _pendingProgress.TryRemove(changed.Id, out _);
-            }
-            else
-            {
-                var currentIds = currentSnapshot.Tasks.Select(task => task.Id).ToHashSet();
+                if (Volatile.Read(ref _disposeStarted) != 0) return;
+                var tasks = _queue.Snapshot.Tasks;
+                var currentIds = tasks.Select(task => task.Id).ToHashSet();
                 foreach (var taskId in _observedAttempts.Keys.Where(taskId => !currentIds.Contains(taskId)).ToArray())
                 {
                     _observedAttempts.Remove(taskId);
                     _pendingProgress.TryRemove(taskId, out _);
                 }
-                foreach (var task in currentSnapshot.Tasks)
-                {
-                    if (ObserveAttempt(task.Id, task.AttemptCount))
-                        _pendingProgress.TryRemove(task.Id, out _);
-                }
+                for (var i = 0; i < tasks.Count; i++) ObserveAttempt(tasks[i], i);
             }
         }
 
-        InvokeOnUi(() => QueueChangedOnUi(args));
+        QueueChangedOnUi(args);
     }
 
     private void QueueChangedOnUi(TransferQueueChangedEventArgs args)
     {
-        var currentSnapshot = _queue.Snapshot;
-        // State notifications are not discarded: completion/CDN callbacks must run once even
-        // when several states arrive within one rendering interval.
-        var changedTasks = (args.ChangedTaskId is { } id
-            ? args.Snapshot.Tasks.Where(task => task.Id == id)
-            : args.Snapshot.Tasks).ToArray();
-        var latestTasks = (args.ChangedTaskId is { } latestId
-            ? currentSnapshot.Tasks.Where(task => task.Id == latestId)
-            : currentSnapshot.Tasks).ToArray();
-        var structuralChange = args.ChangedTaskId is null || latestTasks.Any(task =>
-            !_displayTasks.TryGetValue(task.Id, out var previous) ||
-            previous.State != task.State || previous.AttemptCount != task.AttemptCount ||
-            previous.TotalBytes != task.TotalBytes || previous.Failure != task.Failure);
-        foreach (var task in latestTasks)
+        if (args.ChangedTaskId is not { } id)
         {
-            // Checkpoint-only notifications do not rebuild lists, but must still replace
-            // the cached record used by subsequent progress rendering.
-            _displayTasks[task.Id] = task;
-            if (_knownAttempts.TryGetValue(task.Id, out var previousAttempt) &&
-                task.AttemptCount != previousAttempt)
-                _progress.TryRemove(task.Id, out _);
-            _knownAttempts[task.Id] = task.AttemptCount;
+            var tasks = args.Snapshot.Tasks;
+            InvokeOnUi(() => ApplyQueueSnapshot(tasks));
+            return;
         }
 
-        if (!_initializing)
+        // Observe attempts before PumpAsync starts the executor. Post only the
+        // affected record, never the entire queue snapshot for every checkpoint.
+        TransferTaskRecord changed;
+        int index;
+        lock (_attemptSync)
         {
-            var latestById = latestTasks.ToDictionary(task => task.Id);
-            foreach (var task in changedTasks)
-            {
-                _knownStates.TryGetValue(task.Id, out var previous);
-                if (latestById.TryGetValue(task.Id, out var latest) &&
-                    latest.AttemptCount == task.AttemptCount && latest.State == task.State)
-                {
-                    if (task.State == TransferTaskState.Completed)
-                        _pendingProgress[task.Id] = new TransferProgress(task.TotalBytes, task.TotalBytes);
-                    if (task.State is TransferTaskState.Completed or TransferTaskState.Failed or
-                        TransferTaskState.Cancelled or TransferTaskState.Paused or TransferTaskState.Interrupted)
-                        ApplyPendingProgress(task.Id);
-                }
-
-                if (task.State == TransferTaskState.Completed &&
-                    previous != TransferTaskState.Completed)
-                {
-                    TransferCompleted?.Invoke(this, new TransferCompletedEventArgs(task));
-                }
-                if (task.State is TransferTaskState.Completed or TransferTaskState.Failed &&
-                    previous != task.State)
-                {
-                    TransferFinished?.Invoke(this, new TransferFinishedEventArgs(task));
-                }
-                _knownStates[task.Id] = task.State;
-            }
+            if (Volatile.Read(ref _disposeStarted) != 0) return;
+            var hint = _observedAttempts.GetValueOrDefault(id).Index;
+            var published = args.Snapshot.Tasks;
+            index = FindIndex(published, id, hint);
+            if (index < 0) return;
+            changed = published[index];
+            var latest = _queue.Snapshot.Tasks;
+            var currentIndex = FindIndex(latest, id, index);
+            if (currentIndex >= 0) ObserveAttempt(latest[currentIndex], currentIndex);
         }
-        if (args.ChangedTaskId is null)
+        InvokeOnUi(() =>
         {
-            var activeIds = currentSnapshot.Tasks.Select(task => task.Id).ToHashSet();
-            foreach (var taskId in _knownStates.Keys.Where(taskId => !activeIds.Contains(taskId)).ToArray())
-                _knownStates.Remove(taskId);
-            foreach (var taskId in _knownAttempts.Keys.Where(taskId => !activeIds.Contains(taskId)).ToArray())
-                _knownAttempts.Remove(taskId);
-            foreach (var taskId in _progress.Keys.Where(taskId => !activeIds.Contains(taskId)).ToArray())
-                _progress.TryRemove(taskId, out _);
-        }
-        _viewsDirty |= structuralChange;
+            var tasks = _queue.Snapshot.Tasks;
+            var current = FindIndex(tasks, id, index);
+            var latest = current >= 0 ? tasks[current] : null;
+            if (latest is not null) UpdateDisplayTask(latest);
+            NotifyTaskState(changed, latest);
+        });
     }
 
-    private bool ObserveAttempt(Guid taskId, int attemptCount)
+    private static int FindIndex(IReadOnlyList<TransferTaskRecord> tasks, Guid id, int hint)
     {
-        if (_observedAttempts.TryGetValue(taskId, out var previous))
+        // Removing completed tasks can shift indices before a posted callback runs.
+        if ((uint)hint < (uint)tasks.Count && tasks[hint].Id == id) return hint;
+        for (var i = tasks.Count - 1; i >= 0; i--)
+            if (tasks[i].Id == id) return i;
+        return -1;
+    }
+
+    private void ObserveAttempt(TransferTaskRecord task, int index)
+    {
+        if (_observedAttempts.TryGetValue(task.Id, out var previous) && previous.Attempt != task.AttemptCount)
+            _pendingProgress.TryRemove(task.Id, out _);
+        _observedAttempts[task.Id] = (task.AttemptCount, index);
+    }
+
+    private void ApplyQueueSnapshot(IReadOnlyList<TransferTaskRecord> changed)
+    {
+        var latest = _queue.Snapshot.Tasks;
+        _displayTasks.Clear();
+        foreach (var task in latest) UpdateDisplayTask(task);
+        foreach (var task in changed) NotifyTaskState(task, _displayTasks.GetValueOrDefault(task.Id));
+        foreach (var taskId in _knownStates.Keys.Where(id => !_displayTasks.ContainsKey(id)).ToArray())
+            _knownStates.Remove(taskId);
+        foreach (var taskId in _knownAttempts.Keys.Where(id => !_displayTasks.ContainsKey(id)).ToArray())
+            _knownAttempts.Remove(taskId);
+        foreach (var taskId in _progress.Keys.Where(id => !_displayTasks.ContainsKey(id)).ToArray())
+            _progress.TryRemove(taskId, out _);
+        _viewsDirty = true;
+    }
+
+    private void UpdateDisplayTask(TransferTaskRecord task)
+    {
+        _viewsDirty |= !_displayTasks.TryGetValue(task.Id, out var previous) ||
+            previous.State != task.State || previous.AttemptCount != task.AttemptCount ||
+            previous.TotalBytes != task.TotalBytes || previous.Failure != task.Failure;
+        _displayTasks[task.Id] = task;
+        if (_knownAttempts.TryGetValue(task.Id, out var previousAttempt) && task.AttemptCount != previousAttempt)
+            _progress.TryRemove(task.Id, out _);
+        _knownAttempts[task.Id] = task.AttemptCount;
+    }
+
+    private void NotifyTaskState(TransferTaskRecord task, TransferTaskRecord? latest)
+    {
+        if (_initializing) return;
+        // Publish every transition even if rendering several states in one frame.
+        _knownStates.TryGetValue(task.Id, out var previous);
+        if (latest is not null && latest.AttemptCount == task.AttemptCount && latest.State == task.State)
         {
-            if (attemptCount == previous)
-                return false;
-            _observedAttempts[taskId] = attemptCount;
-            return true;
+            if (task.State == TransferTaskState.Completed)
+                _pendingProgress[task.Id] = new TransferProgress(task.TotalBytes, task.TotalBytes);
+            if (task.State is TransferTaskState.Completed or TransferTaskState.Failed or
+                TransferTaskState.Cancelled or TransferTaskState.Paused or TransferTaskState.Interrupted)
+                ApplyPendingProgress(task.Id);
         }
 
-        _observedAttempts.Add(taskId, attemptCount);
-        return false;
+        if (task.State == TransferTaskState.Completed && previous != TransferTaskState.Completed)
+            TransferCompleted?.Invoke(this, new TransferCompletedEventArgs(task));
+        if (task.State is TransferTaskState.Completed or TransferTaskState.Failed && previous != task.State)
+            TransferFinished?.Invoke(this, new TransferFinishedEventArgs(task));
+        _knownStates[task.Id] = task.State;
     }
 
     private void QueueProgressChanged(object? sender, TransferTaskProgressEventArgs args)
@@ -693,17 +698,21 @@ internal sealed class TransferQueueControl : UserControl
 
     private ListView? SelectedList() => _tabs.SelectedTab?.Controls.OfType<ListView>().FirstOrDefault();
 
-    private void RefreshSelectedList()
+    private void RefreshSelectedList(TransferStoreSnapshot snapshot)
     {
         var list = SelectedList();
         if (list is null || list == _batches) return;
-        if (_dirtyLists.Remove(list) && _listRows.TryGetValue(list, out var rows))
-            Populate(list, rows.Select(task => _displayTasks.GetValueOrDefault(task.Id, task)).ToArray());
-        else
-            foreach (ListViewItem item in list.Items)
-                if (item.Tag is TransferTaskRecord task)
-                    UpdateItem(item, _displayTasks.GetValueOrDefault(task.Id, task));
+        // Only the selected tab needs to order its rows. Take before materializing
+        // so LINQ can use its stable partial sort for the first visible window.
+        IEnumerable<TransferTaskRecord> rows = snapshot.Tasks;
+        if (list == _active) rows = rows.Where(IsActiveRow);
+        else if (list == _completed) rows = rows.Where(task => task.State == TransferTaskState.Completed);
+        else if (list == _failed) rows = rows.Where(task => task.State == TransferTaskState.Failed);
+        Populate(list, rows.OrderByDescending(task => task.UpdatedAt).Take(VisibleTaskLimit));
     }
+
+    private static bool IsActiveRow(TransferTaskRecord task) =>
+        task.State is not (TransferTaskState.Completed or TransferTaskState.Cancelled or TransferTaskState.Failed);
 
     private bool ApplyPendingProgress(Guid taskId) =>
         _pendingProgress.TryRemove(taskId, out var pending) && ApplyProgress(taskId, pending);
@@ -735,10 +744,14 @@ internal sealed class TransferQueueControl : UserControl
         StructuralRefreshCount++;
         _displayTasks.Clear();
         _batchContributions.Clear();
+        int active = 0, completed = 0, failed = 0;
         foreach (var task in snapshot.Tasks)
         {
             _displayTasks[task.Id] = task;
             if (task.BatchId is not null) _batchContributions[task.Id] = DisplayedBytes(task);
+            if (IsActiveRow(task)) active++;
+            else if (task.State == TransferTaskState.Completed) completed++;
+            else if (task.State == TransferTaskState.Failed) failed++;
         }
         var tasksByBatch = snapshot.Tasks.Where(task => task.BatchId is not null)
             .ToLookup(task => task.BatchId!.Value);
@@ -756,41 +769,13 @@ internal sealed class TransferQueueControl : UserControl
         _batches.VirtualListSize = _batchRows.Length;
         _batches.Invalidate();
 
-        var all = snapshot.Tasks
-            .OrderByDescending(task => task.UpdatedAt)
-            .ToArray();
-        var active = all
-            .Where(task => task.State is not (
-                TransferTaskState.Completed or
-                TransferTaskState.Cancelled or
-                TransferTaskState.Failed))
-            .OrderByDescending(task => task.UpdatedAt)
-            .ToArray();
-        var completed = all
-            .Where(task => task.State == TransferTaskState.Completed)
-            .ToArray();
-        var failed = all
-            .Where(task => task.State == TransferTaskState.Failed)
-            .OrderByDescending(task => task.UpdatedAt)
-            .ToArray();
-
-        SetListRows(_all, all);
-        SetListRows(_active, active);
-        SetListRows(_completed, completed);
-        SetListRows(_failed, failed);
-        RefreshSelectedList();
+        RefreshSelectedList(snapshot);
 
         _tabs.TabPages[0].Text = $"批次 ({_batchRows.Length:N0})";
-        _tabs.TabPages[1].Text = TabText("全部", all.Length);
-        _tabs.TabPages[2].Text = TabText("进行中", active.Length);
-        _tabs.TabPages[3].Text = TabText("成功", completed.Length);
-        _tabs.TabPages[4].Text = TabText("失败", failed.Length);
-    }
-
-    private void SetListRows(ListView list, TransferTaskRecord[] rows)
-    {
-        _listRows[list] = rows.Take(VisibleTaskLimit).ToArray();
-        _dirtyLists.Add(list);
+        _tabs.TabPages[1].Text = TabText("全部", snapshot.Tasks.Count);
+        _tabs.TabPages[2].Text = TabText("进行中", active);
+        _tabs.TabPages[3].Text = TabText("成功", completed);
+        _tabs.TabPages[4].Text = TabText("失败", failed);
     }
 
     private void RetrieveBatchItem(object? sender, RetrieveVirtualItemEventArgs args)
@@ -824,17 +809,19 @@ internal sealed class TransferQueueControl : UserControl
             UpdateItem(row, task);
             return row;
         }).ToArray();
-        var retained = rows.ToHashSet();
+        if (rows.SequenceEqual(list.Items.Cast<ListViewItem>())) return;
         var ranks = rows.Select((row, index) => (row, index)).ToDictionary(pair => pair.row, pair => pair.index);
         list.BeginUpdate();
         try
         {
             foreach (var row in existing.Values)
-                if (!retained.Contains(row)) row.Remove();
+                if (!ranks.ContainsKey(row)) row.Remove();
             list.Items.AddRange(rows.Where(row => row.ListView is null).ToArray());
-            list.ListViewItemSorter = new TaskRowOrder(ranks);
-            list.Sort();
-            list.ListViewItemSorter = null;
+            if (existing.Count > 0)
+            {
+                list.ListViewItemSorter = new TaskRowOrder(ranks);
+                list.ListViewItemSorter = null;
+            }
         }
         finally { list.EndUpdate(); }
     }
