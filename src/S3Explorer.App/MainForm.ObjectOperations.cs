@@ -386,6 +386,7 @@ internal sealed partial class MainForm
         if (selected.Count == 0) return;
         var profile = _currentProfile!;
         var bucket = _currentBucket!;
+        var location = new S3Location(profile.Name, bucket, _currentPrefix).ToString();
         var keys = new List<string>();
         try
         {
@@ -428,24 +429,44 @@ internal sealed partial class MainForm
             }
             catch (Exception exception)
             {
-                _logger.Error($"Versioning state check failed bucket={_currentBucket}", exception);
+                _logger.Error($"Versioning state check failed bucket={bucket}", exception);
             }
             if (MessageBox.Show(this,
-                    $"将删除 {keys.Count:N0} 个对象。\n\n{versioningWarning}",
-                    "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    $"{location}\n将删除 {keys.Count:N0} 个对象。\n\n{versioningWarning}",
+                    "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
         }
-        try
+        var pending = keys.ToArray();
+        var issues = new List<DeleteIssue>();
+        do
         {
-            SetBusy($"正在删除 {keys.Count:N0} 个对象...");
-            await _storage.DeleteObjectsAsync(profile, bucket, keys, CancellationToken.None);
-            await RefreshAsync();
+            ObjectDeleteResult result;
+            SetBusy($"正在删除 {pending.Length:N0} 个对象...");
+            try
+            {
+                result = await _storage.DeleteObjectsWithResultAsync(profile, bucket, pending, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                ErrorDialog.ShowException(this, "删除失败", "批量删除对象", exception, location);
+                return;
+            }
+            finally { SetIdle(); }
+            issues.RemoveAll(item => item.Kind == DeleteIssueKind.Failed);
+            issues.AddRange(result.Issues);
+            if (result.Error is not null) _logger.Error($"DeleteObjects failed bucket={bucket}", result.Error);
+            if (_currentProfile?.Id == profile.Id && _currentBucket == bucket)
+                await RefreshAsync();
+            if (issues.Count == 0)
+            {
+                _requestStatus.Text = $"已删除 {keys.Count:N0} 个对象";
+                return;
+            }
+            using var dialog = new DeleteResultDialog(location, keys.Count, issues, result.Error);
+            if (dialog.ShowDialog(this) != DialogResult.Retry) return;
+            pending = issues.Where(issue => issue.Kind == DeleteIssueKind.Failed).Select(issue => issue.Key).ToArray();
         }
-        catch (Exception exception)
-        {
-            ErrorDialog.ShowException(this, "删除失败", "批量删除对象", exception, CurrentLocationText());
-        }
-        finally { SetIdle(); }
+        while (pending.Length > 0);
     }
 
     private async Task PasteObjectClipboardAsync()

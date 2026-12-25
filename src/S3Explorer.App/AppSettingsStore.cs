@@ -17,6 +17,7 @@ internal sealed record AppSettings
     public bool RememberLayout { get; init; } = true;
     public bool ConfirmDelete { get; init; } = true;
     public bool ConfirmOverwrite { get; init; } = true;
+    public bool RequireFullObjectChecksum { get; init; }
     public bool AutoConnectLastProfile { get; init; }
     public Guid? LastProfileId { get; init; }
     public bool CheckForUpdatesOnStartup { get; init; } = true;

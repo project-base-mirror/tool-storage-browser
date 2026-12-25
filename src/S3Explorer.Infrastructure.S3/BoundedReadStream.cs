@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace S3Explorer.Infrastructure.S3;
 
 internal sealed class BoundedReadStream : Stream
@@ -7,8 +9,11 @@ internal sealed class BoundedReadStream : Stream
     private readonly long _length;
     private readonly bool _leaveOpen;
     private long _position;
+    private readonly IncrementalHash? _sourceHash;
+    private long _hashedLength;
+    public string? SourceSha256 { get; private set; }
 
-    public BoundedReadStream(Stream inner, long length, bool leaveOpen = false)
+    public BoundedReadStream(Stream inner, long length, bool leaveOpen = false, bool hashSource = false)
     {
         if (!inner.CanRead || !inner.CanSeek)
             throw new ArgumentException("分片源流必须支持读取和定位。", nameof(inner));
@@ -18,6 +23,7 @@ internal sealed class BoundedReadStream : Stream
         _start = inner.Position;
         _length = length;
         _leaveOpen = leaveOpen;
+        if (hashSource) _sourceHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     }
 
     public override bool CanRead => true;
@@ -35,7 +41,7 @@ internal sealed class BoundedReadStream : Stream
         var allowed = AllowedCount(count);
         if (allowed == 0) return 0;
         var read = _inner.Read(buffer, offset, allowed);
-        _position += read;
+        Advance(buffer.AsSpan(offset, read));
         return read;
     }
 
@@ -46,7 +52,7 @@ internal sealed class BoundedReadStream : Stream
         var allowed = AllowedCount(buffer.Length);
         if (allowed == 0) return 0;
         var read = await _inner.ReadAsync(buffer[..allowed], cancellationToken).ConfigureAwait(false);
-        _position += read;
+        Advance(buffer.Span[..read]);
         return read;
     }
 
@@ -59,8 +65,23 @@ internal sealed class BoundedReadStream : Stream
         var allowed = AllowedCount(count);
         if (allowed == 0) return 0;
         var read = await _inner.ReadAsync(buffer, offset, allowed, cancellationToken).ConfigureAwait(false);
-        _position += read;
+        Advance(buffer.AsSpan(offset, read));
         return read;
+    }
+
+    private void Advance(ReadOnlySpan<byte> bytes)
+    {
+        // Signing and SDK retries can rewind the stream. Hash each byte once and
+        // never issue a digest if a seek skipped part of the source.
+        var end = _position + bytes.Length;
+        if (_sourceHash is not null && _position <= _hashedLength && end > _hashedLength)
+        {
+            _sourceHash.AppendData(bytes[(int)(_hashedLength - _position)..]);
+            _hashedLength = end;
+            if (end == _length)
+                SourceSha256 = Convert.ToBase64String(_sourceHash.GetHashAndReset());
+        }
+        _position = end;
     }
 
     public override long Seek(long offset, SeekOrigin origin)
@@ -85,12 +106,14 @@ internal sealed class BoundedReadStream : Stream
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) _sourceHash?.Dispose();
         if (disposing && !_leaveOpen) _inner.Dispose();
         base.Dispose(disposing);
     }
 
     public override async ValueTask DisposeAsync()
     {
+        _sourceHash?.Dispose();
         if (!_leaveOpen) await _inner.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
     }

@@ -479,9 +479,14 @@ public sealed partial class S3StorageService : IS3StorageService
                     TransferFailureCategory.Validation,
                     Retryable: false));
 
+            var remote = CreateDownloadIdentity(metadata);
+            if (transferContext.Options.RequireFullObjectChecksum && SelectDownloadChecksum(remote).Value is null)
+                throw new TransferExecutionException(new TransferFailureInfo(
+                    "严格校验已停止下载。服务端未返回支持的 FULL_OBJECT 校验值，请检查对象校验信息和读取权限。",
+                    TransferFailureCategory.Validation, Retryable: false));
+
             temporaryPath = ResumableDownloadFile.ReserveTemporaryPath(localPath, transferContext.DownloadCheckpoint);
             ownsTemporaryPath = true;
-            var remote = CreateDownloadIdentity(metadata);
             transferContext = transferContext with
             {
                 DownloadCheckpoint = transferContext.DownloadCheckpoint ?? new DownloadCheckpoint(
@@ -775,53 +780,91 @@ public sealed partial class S3StorageService : IS3StorageService
 
     public async Task DeleteObjectsAsync(ConnectionProfile profile, string bucket, IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
     {
-        try
-        {
-            await DeleteObjectsCoreAsync(profile, bucket, keys, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            throw ToTransferException(exception);
-        }
+        var result = await DeleteObjectsWithResultAsync(profile, bucket, keys, cancellationToken).ConfigureAwait(false);
+        // Queue and CLI callers require an exception to stop a failed operation.
+        if (result.Error is OperationCanceledException cancelled) throw cancelled;
+        if (result.Error is not null) throw ToTransferException(result.Error);
+        if (result.Issues.Count > 0)
+            throw new TransferExecutionException(new TransferFailureInfo(
+                $"删除对象有 {result.Issues.Count:N0} 项未完成，首项 {result.Issues[0].Key}：{result.Issues[0].Reason}"));
     }
 
-    private async Task DeleteObjectsCoreAsync(ConnectionProfile profile, string bucket, IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
+    public async Task<ObjectDeleteResult> DeleteObjectsWithResultAsync(
+        ConnectionProfile profile, string bucket, IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
     {
-        if (keys.Count == 0)
-            return;
-        // Validate the entire user selection before its first batch or fallback.
-        // A later unsafe key must not leave an earlier batch already deleted.
-        foreach (var key in keys) MinioObjectKeyPolicy.Validate(profile.ServiceType, key);
-
-        using var client = _factory.Create(profile);
-        if (!S3CompatibilityPolicy.ShouldUseMultiObjectDelete(profile))
+        if (keys.Count == 0) return new([], null);
+        var targets = keys.Distinct(StringComparer.Ordinal).ToArray();
+        var issues = new List<DeleteIssue>();
+        int processed = 0, inFlight = 0;
+        try
         {
-            await DeleteOneByOneAsync(client, bucket, keys, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        foreach (var batch in keys.Chunk(1000))
-        {
-            var request = new DeleteObjectsRequest
+            foreach (var key in targets) MinioObjectKeyPolicy.Validate(profile.ServiceType, key);
+            using var client = _factory.Create(profile);
+            var multi = S3CompatibilityPolicy.ShouldUseMultiObjectDelete(profile);
+            foreach (var batch in targets.Chunk(1000))
             {
-                BucketName = bucket,
-                Objects = batch.Select(key => new KeyVersion { Key = key }).ToList()
-            };
-            try
-            {
-                var response = await client.DeleteObjectsAsync(request, cancellationToken).ConfigureAwait(false);
-                var deleteErrors = response.DeleteErrors ?? [];
-                if (deleteErrors.Count > 0)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (multi)
                 {
-                    var first = deleteErrors[0];
-                    throw new InvalidOperationException(
-                        $"删除对象时有 {deleteErrors.Count:N0} 项失败；首项 Key={first.Key}，Code={first.Code}。");
+                    var request = new DeleteObjectsRequest
+                    {
+                        BucketName = bucket, Quiet = false,
+                        Objects = batch.Select(key => new KeyVersion { Key = key }).ToList()
+                    };
+                    DeleteObjectsResponse? response = null;
+                    inFlight = batch.Length;
+                    try { response = await client.DeleteObjectsAsync(request, cancellationToken).ConfigureAwait(false); }
+                    // The SDK can throw even for HTTP 200 with per-object errors.
+                    catch (DeleteObjectsException ex) { response = ex.Response; }
+                    catch (AmazonS3Exception ex) when (S3CompatibilityPolicy.ShouldFallbackToSingleDelete(ex))
+                    {
+                        inFlight = 0;
+                        multi = false;
+                    }
+                    if (multi)
+                    {
+                        var failed = (response!.DeleteErrors ?? []).ToLookup(error => error.Key, StringComparer.Ordinal);
+                        var deleted = (response.DeletedObjects ?? []).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
+                        foreach (var key in batch)
+                        {
+                            if (failed[key].FirstOrDefault() is { } failure)
+                                issues.Add(new(key, DeleteIssueKind.Failed,
+                                    SensitiveDataRedactor.Redact($"{failure.Code} {failure.Message}")));
+                            else if (!deleted.Contains(key))
+                                issues.Add(new(key, DeleteIssueKind.Unconfirmed, "服务端未返回该对象的删除结果"));
+                        }
+                        processed += batch.Length;
+                        inFlight = 0;
+                        if (issues.Count > 0) break;
+                        continue;
+                    }
+                }
+                foreach (var key in batch)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    inFlight = 1;
+                    await client.DeleteObjectAsync(bucket, key, cancellationToken).ConfigureAwait(false);
+                    processed++;
+                    inFlight = 0;
                 }
             }
-            catch (AmazonS3Exception ex) when (S3CompatibilityPolicy.ShouldFallbackToSingleDelete(ex))
-            {
-                await DeleteOneByOneAsync(client, bucket, batch, cancellationToken).ConfigureAwait(false);
-            }
+        }
+        catch (Exception ex)
+        {
+            var rejected = ex is AmazonS3Exception s3 && (int)s3.StatusCode is >= 400 and < 500 and not 408;
+            var reason = SensitiveDataRedactor.Redact(ex.Message);
+            for (var i = 0; i < inFlight; i++)
+                issues.Add(new(targets[processed++], rejected ? DeleteIssueKind.Failed : DeleteIssueKind.Unconfirmed, reason));
+            AddUnsent();
+            return new(issues, ex);
+        }
+        AddUnsent();
+        return new(issues, null);
+
+        void AddUnsent()
+        {
+            for (; processed < targets.Length; processed++)
+                issues.Add(new(targets[processed], DeleteIssueKind.NotSent, "已停止，未发送请求"));
         }
     }
 
@@ -966,16 +1009,6 @@ public sealed partial class S3StorageService : IS3StorageService
         }
     }
 
-    private static async Task DeleteOneByOneAsync(
-        IAmazonS3 client,
-        string bucket,
-        IEnumerable<string> keys,
-        CancellationToken cancellationToken)
-    {
-        foreach (var key in keys)
-            await client.DeleteObjectAsync(bucket, key, cancellationToken).ConfigureAwait(false);
-    }
-
     internal static async Task UploadMultipartFileAsync(
         IAmazonS3 client,
         string bucket,
@@ -991,6 +1024,11 @@ public sealed partial class S3StorageService : IS3StorageService
         var conditionalUpload = SupportsUploadConditions(profile, multipart: true);
         if (!conditionalUpload && !transferContext.Options.AllowDestinationOverwrite)
             await CheckUploadDestinationAsync(client, bucket, key, transferContext, cancellationToken).ConfigureAwait(false);
+        // Keep the same source protected from writes/replacement across verification,
+        // the gaps between parallel part reads and the final remote commit.
+        await using var localSource = new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
+            FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        file.Refresh();
         var partSize = MultipartUploadPlanner.EffectivePartSize(file.Length, transferContext.Options.PartSizeBytes);
         // Validate the complete plan before creating a remote upload.
         _ = MultipartUploadPlanner.BuildParts(file.Length, partSize);
@@ -1029,7 +1067,8 @@ public sealed partial class S3StorageService : IS3StorageService
             {
                 var remoteParts = await ListMultipartPartsAsync(
                     client, bucket, key, checkpoint.UploadId, cancellationToken).ConfigureAwait(false);
-                reconciliation = MultipartUploadPlanner.Reconcile(file.Length, partSize, remoteParts);
+                reconciliation = await VerifyLocalUploadPartsAsync(
+                    localSource, checkpoint, remoteParts, cancellationToken).ConfigureAwait(false);
                 checkpoint = checkpoint with { CompletedParts = reconciliation.ConfirmedParts };
             }
             catch (AmazonS3Exception exception) when (IsNoSuchUpload(exception))
@@ -1118,7 +1157,8 @@ public sealed partial class S3StorageService : IS3StorageService
                         128 * 1024,
                         FileOptions.Asynchronous | FileOptions.RandomAccess);
                     source.Position = part.Offset;
-                    await using var bounded = new BoundedReadStream(source, part.Size, leaveOpen: true);
+                    await using var bounded = new BoundedReadStream(source, part.Size, leaveOpen: true,
+                        hashSource: transferContext.Options.RetainFailedTransferState);
                     await using var throttled = new ThrottledReadStream(
                         bounded,
                         transferContext.BandwidthLimiter,
@@ -1150,7 +1190,7 @@ public sealed partial class S3StorageService : IS3StorageService
                     try
                     {
                         completedParts[part.PartNumber] = new MultipartPartCheckpoint(
-                            part.PartNumber, response.ETag, part.Size);
+                            part.PartNumber, response.ETag, part.Size) { SourceSha256 = bounded.SourceSha256 };
                         checkpoint = checkpoint with
                         {
                             CompletedParts = completedParts.Values
@@ -1208,6 +1248,34 @@ public sealed partial class S3StorageService : IS3StorageService
             }
             throw;
         }
+    }
+
+    private static async Task<MultipartUploadReconciliation> VerifyLocalUploadPartsAsync(
+        FileStream source,
+        MultipartUploadCheckpoint checkpoint,
+        IReadOnlyList<MultipartPartCheckpoint> remoteParts,
+        CancellationToken cancellationToken)
+    {
+        var saved = (checkpoint.CompletedParts ?? []).ToDictionary(part => part.PartNumber);
+        var verified = new List<MultipartPartCheckpoint>();
+        foreach (var remote in remoteParts)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // ETags identify the part acknowledged by this upload, not a universal
+            // content hash. Re-send parts that lack a matching, durable local digest.
+            if (!saved.TryGetValue(remote.PartNumber, out var local) ||
+                string.IsNullOrEmpty(local.SourceSha256) || remote.Size != local.Size ||
+                !SameIdentity(remote.ETag, local.ETag))
+                continue;
+
+            source.Position = (remote.PartNumber - 1L) * checkpoint.PartSize;
+            await using var part = new BoundedReadStream(source, remote.Size, leaveOpen: true);
+            var digest = await System.Security.Cryptography.SHA256.HashDataAsync(part, cancellationToken)
+                .ConfigureAwait(false);
+            if (part.Position == remote.Size && Convert.ToBase64String(digest) == local.SourceSha256)
+                verified.Add(remote with { SourceSha256 = local.SourceSha256 });
+        }
+        return MultipartUploadPlanner.Reconcile(source.Length, checkpoint.PartSize, verified);
     }
 
     private static async Task<IReadOnlyList<MultipartPartCheckpoint>> ListMultipartPartsAsync(

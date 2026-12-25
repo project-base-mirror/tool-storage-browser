@@ -15,6 +15,7 @@ internal sealed class TransferRuntimeConfiguration
             MultipartThresholdBytes = settings.MultipartThresholdMb * 1024L * 1024,
             PartSizeBytes = settings.PartSizeMb * 1024L * 1024,
             MultipartConcurrency = settings.MultipartConcurrency,
+            RequireFullObjectChecksum = settings.RequireFullObjectChecksum,
             UploadBytesPerSecond = settings.UploadLimitKibPerSecond * 1024L,
             DownloadBytesPerSecond = settings.DownloadLimitKibPerSecond * 1024L
         };

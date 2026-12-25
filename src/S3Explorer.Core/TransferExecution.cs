@@ -9,6 +9,7 @@ public sealed record TransferExecutionOptions
     public long DownloadBytesPerSecond { get; init; }
     /// <summary>Optional hard upper bound for a single download. Zero means unlimited.</summary>
     public long MaximumDownloadBytes { get; init; }
+    public bool RequireFullObjectChecksum { get; init; }
     public bool AllowDestinationOverwrite { get; init; } = true;
     /// <summary>Only durable queue tasks should retain incomplete transfer state after failure.</summary>
     public bool RetainFailedTransferState { get; init; } = true;
@@ -102,6 +103,8 @@ public sealed record RemoteObjectIdentity(long Length, string? ETag, string? Ver
     public string? FullObjectSha256 { get; init; }
     public string? FullObjectSha1 { get; init; }
     public string? FullObjectCrc32 { get; init; }
+    public string? FullObjectCrc32C { get; init; }
+    public string? FullObjectCrc64Nvme { get; init; }
     public string IntegrityUnavailableReason { get; init; } = "无可用完整对象校验值（仅验证长度与对象身份）";
 }
 

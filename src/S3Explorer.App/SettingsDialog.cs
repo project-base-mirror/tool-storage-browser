@@ -7,6 +7,11 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _remember = new() { Text = "记住窗口布局", AutoSize = true };
     private readonly CheckBox _delete = new() { Text = "删除前确认", AutoSize = true };
     private readonly CheckBox _overwrite = new() { Text = "覆盖前确认", AutoSize = true };
+    private readonly CheckBox _strictDownloads = new()
+    {
+        Name = "RequireFullObjectChecksum", Text = "严格校验 S3 下载（队列和文件剪贴板）",
+        AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(18, 14, 0, 0)
+    };
     private readonly CheckBox _autoConnect = new() { Text = "启动时自动连接最后账户", AutoSize = true };
     private readonly CheckBox _checkForUpdates = new() { Name = "CheckForUpdatesOnStartup", Text = "启动时自动检查更新", AutoSize = true };
     private readonly CheckBox _keepRunningInTray = new() { Name = "KeepRunningInTray", Text = "关闭或最小化主窗口时驻留系统托盘", AutoSize = true };
@@ -80,6 +85,7 @@ internal sealed class SettingsDialog : Form
             RememberLayout = _remember.Checked,
             ConfirmDelete = _delete.Checked,
             ConfirmOverwrite = _overwrite.Checked,
+            RequireFullObjectChecksum = _strictDownloads.Checked,
             AutoConnectLastProfile = _autoConnect.Checked,
             CheckForUpdatesOnStartup = _checkForUpdates.Checked,
             KeepRunningInTray = _keepRunningInTray.Checked,
@@ -105,6 +111,7 @@ internal sealed class SettingsDialog : Form
         _remember.Checked = settings.RememberLayout;
         _delete.Checked = settings.ConfirmDelete;
         _overwrite.Checked = settings.ConfirmOverwrite;
+        _strictDownloads.Checked = settings.RequireFullObjectChecksum;
         _autoConnect.Checked = settings.AutoConnectLastProfile;
         _checkForUpdates.Checked = settings.CheckForUpdatesOnStartup;
         _keepRunningInTray.Checked = settings.KeepRunningInTray;
@@ -214,20 +221,22 @@ internal sealed class SettingsDialog : Form
         row++;
     }
 
-    private static TabPage BuildSecurity()
+    private TabPage BuildSecurity()
     {
         var page = new TabPage("安全");
         var text = new Label
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(18),
-            Text = "✓ 使用 Windows DPAPI CurrentUser 加密 SecretKey 和 SessionToken\r\n\r\n" +
+            Text = "服务端没有可用的完整对象校验值时，严格模式会停止下载，普通模式只核对长度和对象身份。两种模式都会拒绝校验不符的文件。\r\n\r\n" +
+                   "✓ 使用 Windows DPAPI CurrentUser 加密 SecretKey 和 SessionToken\r\n\r\n" +
                    "✓ 日志隐藏 AccessKey、SecretKey、SessionToken、Authorization Header 和预签名查询串\r\n\r\n" +
                    "✓ 导出连接默认不包含凭据\r\n\r\n" +
                    "忽略证书错误仅用于受控测试环境。",
             AutoSize = false
         };
         page.Controls.Add(text);
+        page.Controls.Add(_strictDownloads);
         return page;
     }
 }

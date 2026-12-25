@@ -100,6 +100,9 @@ public sealed record DownloadCheckpoint(
 
 public sealed record MultipartPartCheckpoint(int PartNumber, string ETag, long Size)
 {
+    // Present only for locally uploaded parts. Legacy checkpoints have no content proof.
+    public string? SourceSha256 { get; init; }
+
     public void Validate()
     {
         if (PartNumber is < 1 or > 10_000)
