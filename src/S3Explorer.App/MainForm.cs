@@ -52,7 +52,7 @@ internal sealed partial class MainForm : Form
     private bool _transferLayoutInitialized;
     private readonly SplitContainer _mainSplit = new() { Name = "NavigationLayout", Dock = DockStyle.Fill, Orientation = Orientation.Vertical, FixedPanel = FixedPanel.Panel1 };
     private readonly TreeView _tree = new() { Name = "AccountTree", Dock = DockStyle.Fill, HideSelection = false, ShowNodeToolTips = true, AllowDrop = true };
-    private readonly ListView _objects = new()
+    private readonly ObjectListView _objects = new()
     {
         Name = "ObjectList",
         Dock = DockStyle.Fill,
@@ -88,6 +88,14 @@ internal sealed partial class MainForm : Form
     private readonly System.Windows.Forms.Timer _speedTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _trayNotificationTimer = new() { Interval = 750 };
     private readonly BoundedObjectCache _loadedItems = new(ObjectListingLimits.DefaultCacheLimit);
+    private readonly List<(string Prefix, PagedObjectResult Page)> _recentFolders = [];
+    private bool _showingFolderPreview;
+    private bool _loadingObjectPage;
+    private bool _folderRefreshPending;
+    private bool _updatingObjectRows;
+    private long _viewRevision;
+    private S3ObjectEntry[] _orderedObjects = [];
+    private (int Column, bool Ascending) _objectOrder;
     private readonly NavigationHistoryCoordinator _navigationHistory = new();
     private readonly Dictionary<string, ToolStripItem> _commands = new(StringComparer.OrdinalIgnoreCase);
     private readonly OperationCancellation _navigationCancellation = new();
@@ -650,7 +658,9 @@ internal sealed partial class MainForm : Form
             if (node is null) return;
             if (node.Tag is ConnectionProfile profile)
                 await LoadBucketsAsync(profile, node);
-            else if (node.Tag is BucketNodeTag bucket)
+            else if (node.Tag is BucketNodeTag bucket &&
+                     !(_loadingObjectPage && _currentProfile?.Id == bucket.Profile.Id &&
+                       _currentBucket == bucket.Bucket && _currentPrefix.Length == 0))
                 await NavigateAsync(bucket.Profile, bucket.Bucket, string.Empty, true);
         };
         _tree.AfterSelect += async (_, args) =>
@@ -680,36 +690,36 @@ internal sealed partial class MainForm : Form
             var hit = _objects.HitTest(args.Location).Item;
             if (hit is not null && !hit.Selected)
             {
-                _objects.SelectedItems.Cast<ListViewItem>().ToList().ForEach(item => item.Selected = false);
+                _objects.SelectedIndices.Clear();
                 hit.Selected = true;
             }
             _objectMenu.Show(_objects, args.Location);
         };
         _objects.ItemActivate += async (_, _) =>
         {
-            if (_objects.SelectedItems.Count == 0) return;
-            if (_objects.SelectedItems[0].Tag is ParentDirectoryTag)
+            if (_objects.SelectedIndices.Count == 0) return;
+            var tag = _objects.TagAt(_objects.SelectedIndices[0]);
+            if (tag is ParentDirectoryTag)
                 await NavigateUpAsync();
-            else if (_objects.SelectedItems[0].Tag is LoadMoreTag)
-                await LoadObjectsPageAsync(false);
-            else if (_objects.SelectedItems[0].Tag is S3ObjectEntry entry)
+            else if (tag is LoadMoreTag && !_loadingObjectPage)
+                await LoadObjectsPageAsync(ObjectPageLoad.NextPage);
+            else if (tag is S3ObjectEntry entry)
             {
                 if (entry.IsDirectory)
                     await NavigateAsync(_currentProfile!, _currentBucket!, entry.Key, true);
-                else
+                else if (!_showingFolderPreview)
                     await ShowPropertiesAsync();
             }
         };
         _objects.SelectedIndexChanged += (_, _) =>
         {
-            UpdateSelectionStatus();
-            UpdateCommandStates();
+            if (!_updatingObjectRows) UpdateObjectSelection();
         };
-        _objects.ColumnClick += (_, args) =>
+        _objects.ColumnClick += async (_, args) =>
         {
             if (_sortColumn == args.Column) _sortAscending = !_sortAscending;
             else { _sortColumn = args.Column; _sortAscending = true; }
-            ApplyFilterAndSort();
+            await ApplyFilterAndSortAsync();
         };
         _objects.DragEnter += (_, args) =>
         {
@@ -744,30 +754,28 @@ internal sealed partial class MainForm : Form
             _searchTimer.Stop();
             _searchTimer.Start();
         };
-        _searchTimer.Tick += (_, _) =>
+        _searchTimer.Tick += async (_, _) =>
         {
             _searchTimer.Stop();
-            ApplyFilterAndSort();
+            await ApplyFilterAndSortAsync();
         };
-        _speedTimer.Tick += (_, _) =>
+        _speedTimer.Tick += async (_, _) =>
         {
             _ = OwnsObjectClipboard();
             _uploadSpeed.Text = $"↑ {FileSizeFormatter.Format((long)_transfers.UploadBytesPerSecond)}/s";
             _downloadSpeed.Text = $"↓ {FileSizeFormatter.Format((long)_transfers.DownloadBytesPerSecond)}/s";
             UpdateTrayStatus();
+            if (_folderRefreshPending && !_loadingObjectPage && !UseWaitCursor)
+            {
+                _folderRefreshPending = false;
+                await LoadObjectsPageAsync(ObjectPageLoad.TransferRefresh);
+            }
         };
         _transfers.TransferCompleted += async (_, args) =>
         {
             if (!_closing)
                 await ProcessCompletedCdnUploadsAsync([args.Task]);
-            if (!_closing &&
-                ((_currentProfile?.Id == args.Task.ProfileId &&
-                  string.Equals(_currentBucket, args.Task.Bucket, StringComparison.Ordinal)) ||
-                 (_currentProfile?.Id == args.Task.EffectiveDestinationProfileId &&
-                  string.Equals(_currentBucket, args.Task.DestinationBucket, StringComparison.Ordinal))))
-            {
-                await RefreshAsync();
-            }
+            if (!_closing) InvalidateTransferredObjects(args.Task);
         };
         _transfers.TransferFinished += (_, args) => QueueTrayTransferNotification(args.Task);
         _trayNotificationTimer.Tick += (_, _) => FlushTrayTransferNotifications();
@@ -787,7 +795,7 @@ internal sealed partial class MainForm : Form
         {
             if (args.Control && args.KeyCode == Keys.L) { _address.Focus(); _address.SelectAll(); args.Handled = true; }
             else if (args.Control && args.KeyCode == Keys.F) { _search.Focus(); _search.SelectAll(); args.Handled = true; }
-            else if (args.KeyCode == Keys.Escape) _objects.SelectedItems.Cast<ListViewItem>().ToList().ForEach(item => item.Selected = false);
+            else if (args.KeyCode == Keys.Escape) _objects.SelectedIndices.Clear();
             else if (args.KeyCode == Keys.F5) { args.Handled = true; await RefreshAsync(); }
         };
     }
@@ -922,7 +930,21 @@ internal sealed partial class MainForm : Form
         if (_currentProfile is not null)
         {
             var latest = _profiles.FirstOrDefault(profile => profile.Id == _currentProfile.Id);
-            if (latest is null) Disconnect(); else _currentProfile = latest;
+            if (latest is null) Disconnect();
+            else
+            {
+                if (!SameConnectionSettings(_currentProfile, latest))
+                {
+                    _recentFolders.Clear();
+                    if (_loadingObjectPage)
+                    {
+                        CancelNavigation();
+                        ClearObjectListing();
+                        SetIdle();
+                    }
+                }
+                _currentProfile = latest;
+            }
         }
         if (refreshTree) PopulateProfiles();
     }
@@ -1829,12 +1851,16 @@ internal sealed partial class MainForm : Form
 
     private async Task LoadBucketsAsync(ConnectionProfile profile, TreeNode profileNode)
     {
+        _loadingObjectPage = false;
+        _folderRefreshPending = false;
+        if (_showingFolderPreview) ClearObjectListing();
+        _recentFolders.Clear();
         var revision = ++_navigationRevision;
         var cancellationToken = _navigationCancellation.StartNew();
         SetBusy($"正在连接 {profile.Name}...");
         try
         {
-            var buckets = await _storage.ListBucketsAsync(profile, cancellationToken);
+            var buckets = await Task.Run(() => _storage.ListBucketsAsync(profile, cancellationToken), cancellationToken);
             if (revision != _navigationRevision || cancellationToken.IsCancellationRequested)
                 return;
 
@@ -1938,22 +1964,28 @@ internal sealed partial class MainForm : Form
         _currentProfile = null;
         _currentBucket = null;
         _currentPrefix = string.Empty;
-        _loadedItems.Clear();
-        _objects.Items.Clear();
+        _recentFolders.Clear();
+        ClearObjectListing();
+        SetIdle();
         Text = WindowTitle();
         _connectionStatus.Text = "未连接";
         _pathStatus.Text = "s3://";
         _address.Text = string.Empty;
-        UpdateCommandStates();
     }
 
     private void ShowConnectionSummary(ConnectionProfile profile, TreeNode node, int? bucketCount = null)
     {
+        if (_loadingObjectPage)
+        {
+            CancelNavigation();
+            SetIdle();
+        }
+        _recentFolders.Clear();
+        ClearObjectListing();
+        _objects.VirtualMode = false;
         _objects.BeginUpdate();
         try
         {
-            _objects.Items.Clear();
-            _loadedItems.Clear();
             AddSummaryItem("连接名称", profile.Name);
             AddSummaryItem("Endpoint", profile.Endpoint);
             AddSummaryItem("签名 Region", profile.EffectiveSignatureRegion);
@@ -1990,6 +2022,8 @@ internal sealed partial class MainForm : Form
 
     private async Task NavigateAsync(ConnectionProfile profile, string bucket, string prefix, bool addHistory)
     {
+        if (_currentProfile is null || !SameConnectionSettings(_currentProfile, profile) || _currentBucket != bucket)
+            _recentFolders.Clear();
         _currentProfile = profile;
         _currentBucket = bucket;
         _currentPrefix = prefix;
@@ -1998,50 +2032,90 @@ internal sealed partial class MainForm : Form
         _address.Text = location.ToString();
         _pathStatus.Text = location.ToString();
         _connectionStatus.Text = $"已连接：{profile.Name}";
-        if (addHistory)
-            AddHistory(location);
-        await LoadObjectsPageAsync(true);
-        UpdateCommandStates();
+        if (addHistory) _navigationHistory.Record(location);
+        await LoadObjectsPageAsync(ObjectPageLoad.Navigate);
     }
 
-    private async Task LoadObjectsPageAsync(bool reset)
+    private void ClearObjectListing()
+    {
+        _viewRevision++;
+        _searchTimer.Stop();
+        _folderRefreshPending = false;
+        _loadedItems.Reset(Math.Clamp(_settings.ObjectCacheLimit,
+            ObjectListingLimits.MinimumCacheLimit, ObjectListingLimits.MaximumCacheLimit));
+        _orderedObjects = [];
+        _showingFolderPreview = false;
+        _hasMore = _objectLimitReached = false;
+        _continuationToken = null;
+        _updatingObjectRows = true;
+        try { _objects.ClearRows(); }
+        finally { _updatingObjectRows = false; }
+        _objectStatus.Text = "0 个对象";
+        UpdateObjectSelection();
+    }
+
+    private void InvalidateTransferredObjects(TransferTaskRecord task)
+    {
+        if (_currentBucket is null || _objects.ShowingSummary) return;
+        if (task.Direction is TransferDirection.Upload or TransferDirection.DeleteRemote or TransferDirection.Move)
+            InvalidateKey(task.ProfileId, task.Bucket, task.ObjectKey);
+        if (task.Direction is TransferDirection.Copy or TransferDirection.Move)
+            InvalidateKey(task.EffectiveDestinationProfileId, task.DestinationBucket, task.DestinationObjectKey);
+
+        void InvalidateKey(Guid profileId, string bucket, string key)
+        {
+            if (_currentProfile?.Id != profileId || _currentBucket != bucket) return;
+            _recentFolders.RemoveAll(folder => key.StartsWith(folder.Prefix, StringComparison.Ordinal));
+            if (key.StartsWith(_currentPrefix, StringComparison.Ordinal)) _folderRefreshPending = true;
+        }
+    }
+
+    private enum ObjectPageLoad { Navigate, Refresh, NextPage, TransferRefresh }
+
+    private async Task LoadObjectsPageAsync(ObjectPageLoad load)
     {
         if (_currentProfile is null || _currentBucket is null) return;
 
+        var reset = load != ObjectPageLoad.NextPage;
+        var keepRows = load == ObjectPageLoad.TransferRefresh;
         var profile = _currentProfile;
         var bucket = _currentBucket;
         var prefix = _currentPrefix;
         var continuationToken = reset ? null : _continuationToken;
+        var pageSize = Math.Clamp(_settings.ObjectPageSize,
+            ObjectListingLimits.MinimumPageSize, ObjectListingLimits.MaximumPageSize);
         var cancellationToken = reset
             ? _navigationCancellation.StartNew()
             : _navigationCancellation.CurrentOrStart();
 
-        if (reset)
-        {
-            _loadedItems.Reset(Math.Clamp(
-                _settings.ObjectCacheLimit,
-                ObjectListingLimits.MinimumCacheLimit,
-                ObjectListingLimits.MaximumCacheLimit));
-            _continuationToken = null;
-            _hasMore = false;
-            _objectLimitReached = false;
-            _objects.Items.Clear();
-        }
-
         var revision = ++_navigationRevision;
-        SetBusy("正在加载对象...");
+        _loadingObjectPage = true;
+        PagedObjectResult? cached = null;
         try
         {
-            var page = await _storage.ListObjectsAsync(
-                profile,
-                bucket,
-                prefix,
-                continuationToken,
-                Math.Clamp(
-                    _settings.ObjectPageSize,
-                    ObjectListingLimits.MinimumPageSize,
-                    ObjectListingLimits.MaximumPageSize),
-                cancellationToken);
+            if (load is ObjectPageLoad.Navigate or ObjectPageLoad.Refresh)
+            {
+                if (load == ObjectPageLoad.Refresh) _recentFolders.Clear();
+                else cached = _recentFolders.FirstOrDefault(folder => folder.Prefix == prefix).Page;
+                ClearObjectListing();
+            }
+
+            // Client construction and credential resolution can be synchronous.
+            var request = Task.Run(() => _storage.ListObjectsAsync(
+                profile, bucket, prefix, continuationToken, pageSize, cancellationToken), cancellationToken);
+            _requestStatus.Text = cached is null ? "正在加载对象..." : "已显示缓存，正在刷新...";
+            UseWaitCursor = false;
+            if (load == ObjectPageLoad.Navigate && cached is null && prefix.Length > 0)
+                _objects.ShowRows([], showParent: true, showMore: false, paged: _objects.VirtualMode);
+            if (cached is not null)
+            {
+                _showingFolderPreview = true;
+                _loadedItems.AddRange(cached.Items);
+                _hasMore = cached.HasMore && !_loadedItems.LimitReached && !string.IsNullOrEmpty(cached.ContinuationToken);
+                await ApplyFilterAndSortAsync();
+            }
+
+            var page = await request;
             if (revision != _navigationRevision ||
                 cancellationToken.IsCancellationRequested ||
                 _currentProfile?.Id != profile.Id ||
@@ -2051,13 +2125,36 @@ internal sealed partial class MainForm : Form
                 return;
             }
 
-            var addResult = _loadedItems.AddRange(page.Items);
+            var unchanged = (cached is not null || keepRows) && _loadedItems.Items.SequenceEqual(page.Items);
+            if (reset)
+            {
+                _showingFolderPreview = false;
+                if (!unchanged && (cached is not null || keepRows))
+                {
+                    _loadedItems.Clear();
+                    _orderedObjects = [];
+                }
+                // Only keep first pages in this bucket. Every visit still fetches a fresh page.
+                _recentFolders.RemoveAll(folder => folder.Prefix == prefix);
+                _recentFolders.Insert(0, (prefix, page));
+                var capacity = Math.Min(8, _loadedItems.Limit / pageSize);
+                if (_recentFolders.Count > capacity)
+                    _recentFolders.RemoveRange(capacity, _recentFolders.Count - capacity);
+            }
+            var addResult = unchanged
+                ? new ObjectCacheAddResult(_loadedItems.Count, false)
+                : _loadedItems.AddRange(page.Items);
+            var hadMore = _hasMore;
             _objectLimitReached = addResult.Truncated || (_loadedItems.LimitReached && page.HasMore);
             _hasMore = page.HasMore &&
                 !_objectLimitReached &&
                 !string.IsNullOrEmpty(page.ContinuationToken);
             _continuationToken = _hasMore ? page.ContinuationToken : null;
-            ApplyFilterAndSort();
+            if (unchanged && hadMore == _hasMore && !_objectLimitReached)
+                UpdateObjectSelection();
+            else
+                await ApplyFilterAndSortAsync();
+            if (revision != _navigationRevision) return;
             _logger.Info(
                 $"ListObjects profile={profile.Name} bucket={bucket} prefix={prefix} received={page.Items.Count} added={addResult.AddedCount} total={_loadedItems.Count} hasMore={_hasMore} limitReached={_objectLimitReached}");
         }
@@ -2065,12 +2162,21 @@ internal sealed partial class MainForm : Form
         catch (Exception exception)
         {
             _logger.Error($"ListObjects failed bucket={bucket} prefix={prefix}", exception);
+            if (revision != _navigationRevision) return;
+            if (reset && !keepRows)
+            {
+                _recentFolders.RemoveAll(folder => folder.Prefix == prefix);
+                ClearObjectListing();
+            }
             ErrorDialog.ShowException(this, "加载失败", "列出对象", exception, $"s3://{profile.Name}/{bucket}/{prefix}");
         }
         finally
         {
             if (revision == _navigationRevision)
+            {
+                _loadingObjectPage = false;
                 SetIdle();
+            }
         }
     }
 
@@ -2086,46 +2192,99 @@ internal sealed partial class MainForm : Form
         return parent;
     }
 
-    private void ApplyFilterAndSort()
+    private async Task ApplyFilterAndSortAsync()
     {
+        if (_currentBucket is null || _objects.ShowingSummary) return;
+        var revision = ++_viewRevision;
         var query = _search.Text.Trim();
-        IEnumerable<S3ObjectEntry> items = _loadedItems.Items;
-        if (!string.IsNullOrEmpty(query))
+        var order = (Column: _sortColumn, Ascending: _sortAscending);
+        var previous = _objectOrder == order ? _orderedObjects : [];
+        var added = _loadedItems.Items.Skip(previous.Length).ToArray();
+        var paged = _hasMore || _loadedItems.Count > ObjectListingLimits.MaximumPageSize;
+        var result = _loadedItems.Count > ObjectListingLimits.MaximumPageSize
+            ? await Task.Run(BuildView)
+            : BuildView();
+        if (revision != _viewRevision) return;
+        _orderedObjects = result.Ordered;
+        _objectOrder = order;
+
+        _updatingObjectRows = true;
+        try
         {
-            items = items.Where(item =>
-                item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.Key.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                Path.GetExtension(item.Name).Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                FileSizeFormatter.Format(item.Size).Contains(query, StringComparison.OrdinalIgnoreCase));
+            _objects.ShowRows(result.Visible, _currentPrefix.Length > 0, _hasMore, paged);
         }
-
-        IOrderedEnumerable<S3ObjectEntry> ordered = items.OrderByDescending(item => item.IsDirectory);
-        Func<S3ObjectEntry, object> selector = _sortColumn switch
-        {
-            1 => item => item.Size,
-            3 => item => item.LastModified ?? DateTimeOffset.MinValue,
-            4 => item => item.StorageClass,
-            _ => item => item.Name
-        };
-        ordered = _sortAscending
-            ? ordered.ThenBy(selector, Comparer<object>.Create(CompareObjects))
-            : ordered.ThenByDescending(selector, Comparer<object>.Create(CompareObjects));
-
-        SynchronizeObjectRows(_objects, ordered.ToArray(), !string.IsNullOrEmpty(_currentPrefix), _hasMore);
+        finally { _updatingObjectRows = false; }
 
         _objectStatus.Text = _objectLimitReached
             ? $"已显示 {_loadedItems.Count:N0} 个对象，已达到内存保护上限"
             : _hasMore
                 ? $"已显示 {_loadedItems.Count:N0} 个对象，还有更多"
                 : $"{_loadedItems.Count:N0} 个对象";
-        UpdateSelectionStatus();
+        UpdateObjectSelection();
+
+        (S3ObjectEntry[] Ordered, S3ObjectEntry[] Visible) BuildView()
+        {
+            var ordered = MergeObjectPage(previous, added, order.Column, order.Ascending);
+            var visible = query.Length == 0 ? ordered : ordered.Where(item =>
+                item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.Key.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                FileSizeFormatter.Format(item.Size).Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return (ordered, visible);
+        }
+    }
+
+    private static S3ObjectEntry[] MergeObjectPage(
+        S3ObjectEntry[] previous, S3ObjectEntry[] added, int column, bool ascending)
+    {
+        if (added.Length == 0) return previous;
+        // S3 pages normally arrive in directory/name order. Sort only an unordered
+        // batch, keeping ties stable across page boundaries and column changes.
+        for (var i = 1; i < added.Length; i++)
+        {
+            if (Compare(added[i - 1], added[i]) <= 0) continue;
+            added = added.Order(Comparer<S3ObjectEntry>.Create(Compare)).ToArray();
+            break;
+        }
+        if (previous.Length == 0) return added;
+        var merged = new S3ObjectEntry[previous.Length + added.Length];
+        int left = 0, right = 0, next = 0;
+        while (left < previous.Length && right < added.Length)
+        {
+            merged[next++] = Compare(previous[left], added[right]) <= 0
+                ? previous[left++] : added[right++];
+        }
+        if (left < previous.Length) previous.AsSpan(left).CopyTo(merged.AsSpan(next));
+        else added.AsSpan(right).CopyTo(merged.AsSpan(next));
+        return merged;
+
+        int Compare(S3ObjectEntry x, S3ObjectEntry y)
+        {
+            if (x.IsDirectory != y.IsDirectory) return x.IsDirectory ? -1 : 1;
+            if (!ascending) (x, y) = (y, x);
+            return column switch
+            {
+                1 => x.Size.CompareTo(y.Size),
+                3 => (x.LastModified ?? DateTimeOffset.MinValue).CompareTo(y.LastModified ?? DateTimeOffset.MinValue),
+                4 => StringComparer.OrdinalIgnoreCase.Compare(x.StorageClass, y.StorageClass),
+                _ => StringComparer.OrdinalIgnoreCase.Compare(x.Name, y.Name)
+            };
+        }
     }
 
     internal static void SynchronizeObjectRows(
         ListView list, IReadOnlyList<S3ObjectEntry> entries, bool showParent, bool showMore)
     {
-        // Retain native rows, selection and focus across paging/filtering. Only new keys
-        // allocate rows; sorting does not reconstruct every existing ListViewItem.
+        // A newly opened, single-page folder is already in display order.
+        if (list.Items.Count == 0 || (showParent && list.Items.Count == 1 && list.Items[0].Tag is ParentDirectoryTag))
+        {
+            var rows = new List<ListViewItem>(entries.Count + 2);
+            if (showParent && list.Items.Count == 0) rows.Add(CreateParentDirectoryItem(list.Font));
+            foreach (var entry in entries) rows.Add(CreateObjectItem(entry));
+            if (showMore) rows.Add(CreateLoadMoreItem(list.Font));
+            list.Items.AddRange(rows.ToArray());
+            return;
+        }
+        // Retain native rows, selection and focus when sorting or filtering.
         var existing = list.Items.Cast<ListViewItem>().ToArray();
         var byIdentity = existing.Where(item => item.Tag is S3ObjectEntry)
             .ToDictionary(item =>
@@ -2155,32 +2314,17 @@ internal sealed partial class MainForm : Form
             desired.Add(item);
         }
         if (showMore)
-        {
-            var more = existing.FirstOrDefault(item => item.Tag is LoadMoreTag);
-            if (more is null)
-            {
-                more = new ListViewItem("加载更多...")
-                {
-                    Tag = new LoadMoreTag(),
-                    ImageKey = "refresh",
-                    Font = new Font(list.Font, FontStyle.Bold),
-                    ForeColor = SystemColors.HotTrack
-                };
-                more.SubItems.AddRange(["", "分页", "", ""]);
-            }
-            desired.Add(more);
-        }
-        var retained = desired.ToHashSet();
+            desired.Add(existing.FirstOrDefault(item => item.Tag is LoadMoreTag) ?? CreateLoadMoreItem(list.Font));
+        if (existing.SequenceEqual(desired)) return;
         var ranks = desired.Select((item, index) => (item, index))
             .ToDictionary(pair => pair.item, pair => pair.index);
         list.BeginUpdate();
         try
         {
             foreach (var item in existing)
-                if (!retained.Contains(item)) item.Remove();
+                if (!ranks.ContainsKey(item)) item.Remove();
             list.Items.AddRange(desired.Where(item => item.ListView is null).ToArray());
             list.ListViewItemSorter = new ObjectRowOrder(ranks);
-            list.Sort();
             list.ListViewItemSorter = null;
         }
         finally { list.EndUpdate(); }
@@ -2192,11 +2336,17 @@ internal sealed partial class MainForm : Form
             ranks[(ListViewItem)left!].CompareTo(ranks[(ListViewItem)right!]);
     }
 
-    private static int CompareObjects(object? left, object? right)
+    private static ListViewItem CreateLoadMoreItem(Font baseFont)
     {
-        if (left is string a && right is string b) return StringComparer.OrdinalIgnoreCase.Compare(a, b);
-        if (left is IComparable comparable) return comparable.CompareTo(right);
-        return 0;
+        var more = new ListViewItem("加载更多...")
+        {
+            Tag = new LoadMoreTag(),
+            ImageKey = "refresh",
+            Font = new Font(baseFont, FontStyle.Bold),
+            ForeColor = SystemColors.HotTrack
+        };
+        more.SubItems.AddRange(["", "分页", "", ""]);
+        return more;
     }
 
     private static ListViewItem CreateObjectItem(S3ObjectEntry entry)
@@ -2218,7 +2368,7 @@ internal sealed partial class MainForm : Form
     {
         if (_currentProfile is null) return;
         if (_currentBucket is null) await ReloadBucketsAsync();
-        else await LoadObjectsPageAsync(true);
+        else await LoadObjectsPageAsync(ObjectPageLoad.Refresh);
     }
 
     private async Task ReloadBucketsAsync()
@@ -2305,12 +2455,6 @@ internal sealed partial class MainForm : Form
             return;
         }
         await NavigateAsync(profile, location.Bucket, location.Prefix, true);
-    }
-
-    private void AddHistory(S3Location location)
-    {
-        if (_navigationHistory.Record(location))
-            UpdateCommandStates();
     }
 
     private async Task NavigateHistoryAsync(int delta)
@@ -2546,7 +2690,7 @@ internal sealed partial class MainForm : Form
         await SaveSettingsAsync();
         ApplyTraySettings();
         if (_currentProfile is not null && _currentBucket is not null)
-            await LoadObjectsPageAsync(true);
+            await LoadObjectsPageAsync(ObjectPageLoad.Refresh);
     }
 
     private void OpenLog()
@@ -2819,8 +2963,22 @@ internal sealed partial class MainForm : Form
 
     private void SelectAllObjects()
     {
-        foreach (ListViewItem item in _objects.Items)
-            item.Selected = item.Tag is S3ObjectEntry;
+        _updatingObjectRows = true;
+        _objects.BeginUpdate();
+        try
+        {
+            for (var i = 0; i < _objects.Items.Count; i++)
+            {
+                if (_objects.TagAt(i) is S3ObjectEntry) _objects.SelectedIndices.Add(i);
+                else _objects.SelectedIndices.Remove(i);
+            }
+        }
+        finally
+        {
+            _objects.EndUpdate();
+            _updatingObjectRows = false;
+        }
+        UpdateObjectSelection();
     }
 
     private void CopySelectedPaths()
@@ -2907,19 +3065,21 @@ internal sealed partial class MainForm : Form
         _ => null
     };
 
-    private List<S3ObjectEntry> SelectedEntries() =>
-        _objects.SelectedItems.Cast<ListViewItem>().Select(item => item.Tag).OfType<S3ObjectEntry>().ToList();
+    // A preview allows immediate folder navigation, never actions on stale objects.
+    private List<S3ObjectEntry> SelectedEntries() => _showingFolderPreview ? [] :
+        _objects.SelectedIndices.Cast<int>().Select(_objects.TagAt).OfType<S3ObjectEntry>().ToList();
 
     private string CurrentLocationText() =>
         _currentProfile is null || _currentBucket is null
             ? "s3://"
             : new S3Location(_currentProfile.Name, _currentBucket, _currentPrefix).ToString();
 
-    private void UpdateSelectionStatus()
+    private void UpdateObjectSelection()
     {
         var selected = SelectedEntries();
         var size = selected.Where(item => !item.IsDirectory).Sum(item => item.Size);
         _selectionStatus.Text = $"已选择 {selected.Count:N0} 个，共 {FileSizeFormatter.Format(size)}";
+        UpdateCommandStates(selected);
     }
 
     private void SetBusy(string text)
@@ -2936,6 +3096,8 @@ internal sealed partial class MainForm : Form
 
     private void CancelNavigation()
     {
+        _loadingObjectPage = false;
+        _viewRevision++;
         _navigationRevision++;
         _navigationCancellation.CancelCurrent();
     }
@@ -2986,13 +3148,13 @@ internal sealed partial class MainForm : Form
         _commands[id] = button;
     }
 
-    private void UpdateCommandStates()
+    private void UpdateCommandStates(List<S3ObjectEntry>? selection = null)
     {
         UpdateAccountOrderButtons();
         var profileSelected = SelectedTreeProfile() is not null;
         var connected = _currentProfile is not null;
         var inBucket = connected && _currentBucket is not null;
-        var selected = SelectedEntries();
+        var selected = selection ?? SelectedEntries();
         var oneFile = selected.Count == 1 && !selected[0].IsDirectory;
         var any = selected.Count > 0;
         var bucketSelected = _tree.SelectedNode?.Tag is BucketNodeTag;
