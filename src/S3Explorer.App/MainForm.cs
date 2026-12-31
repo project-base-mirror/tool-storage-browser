@@ -99,6 +99,7 @@ internal sealed partial class MainForm : Form
     private bool _showingFolderPreview => _previewItems is not null;
     private bool _loadingObjectPage;
     private bool _folderRefreshPending;
+    private bool _transferRefreshStartedThisTick;
     private bool _updatingObjectRows;
     private long _viewRevision;
     private S3ObjectEntry[] _orderedObjects = [];
@@ -787,17 +788,16 @@ internal sealed partial class MainForm : Form
             _uploadSpeed.Text = $"↑ {FileSizeFormatter.Format((long)_transfers.UploadBytesPerSecond)}/s";
             _downloadSpeed.Text = $"↓ {FileSizeFormatter.Format((long)_transfers.DownloadBytesPerSecond)}/s";
             UpdateTrayStatus();
-            if (_folderRefreshPending && !_loadingObjectPage && !UseWaitCursor)
-            {
-                _folderRefreshPending = false;
-                await LoadObjectsPageAsync(ObjectPageLoad.TransferRefresh);
-            }
+            _transferRefreshStartedThisTick = false;
+            await RefreshTransferredObjectsAsync();
         };
         _transfers.TransferCompleted += async (_, args) =>
         {
             if (!_closing)
                 await ProcessCompletedCdnUploadsAsync([args.Task]);
-            if (!_closing) InvalidateTransferredObjects(args.Task);
+            if (_closing) return;
+            InvalidateTransferredObjects(args.Task);
+            await RefreshTransferredObjectsAsync();
         };
         _transfers.TransferFinished += (_, args) =>
         {
@@ -2088,6 +2088,7 @@ internal sealed partial class MainForm : Form
         _viewRevision++;
         _searchTimer.Stop();
         _folderRefreshPending = false;
+        _transferRefreshStartedThisTick = false;
         _loadedPages = 0;
         _loadedItems = new(Math.Clamp(_settings.ObjectCacheLimit,
             ObjectListingLimits.MinimumCacheLimit, ObjectListingLimits.MaximumCacheLimit));
@@ -2100,6 +2101,15 @@ internal sealed partial class MainForm : Form
         finally { _updatingObjectRows = false; }
         _objectStatus.Text = "0 个对象";
         UpdateObjectSelection();
+    }
+
+    private async Task RefreshTransferredObjectsAsync()
+    {
+        // Show the first change immediately and coalesce the rest until the next speed tick.
+        if (!_folderRefreshPending || _transferRefreshStartedThisTick || _loadingObjectPage || UseWaitCursor) return;
+        _folderRefreshPending = false;
+        _transferRefreshStartedThisTick = true;
+        await LoadObjectsPageAsync(ObjectPageLoad.TransferRefresh);
     }
 
     private void InvalidateTransferredObjects(TransferTaskRecord task)
