@@ -110,7 +110,7 @@ MinIO/S3 集成测试是显式 opt-in，不会自动连接生产服务。未配�
 
 详细文档统一从 [`docs/README.md`](docs/README.md) 进入，并按凭据与迁移、兼容性与测试、发布与自动化、交付与版本分类维护。
 
-- 已合入 `main` 但尚未进入正式 tag 的变化见 [`docs/versions/next.md`](docs/versions/next.md)。
+- 已合入 `master` 但尚未进入正式 tag 的变化见 [`docs/versions/next.md`](docs/versions/next.md)。
 - 已发布版本的交付内容、兼容性、验证和已知限制见 [`docs/versions/`](docs/versions/README.md)。
 - `v0.5`–`v0.8` 的后续规划与明确延后项见 [`docs/Roadmap-v0.5-v0.8.md`](docs/Roadmap-v0.5-v0.8.md)。
 

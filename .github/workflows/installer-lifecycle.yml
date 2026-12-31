@@ -2,7 +2,7 @@ name: Installer lifecycle
 
 on:
   pull_request:
-    branches: [main]
+    branches: [master]
     paths:
       - 'installer/**'
       - 'src/S3Explorer.Updater/**'

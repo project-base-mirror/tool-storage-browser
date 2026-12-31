@@ -4,7 +4,7 @@
 
 `v0.5.1` 是仓库建立自动发布链后的首个正式 GitHub Release。`v0.2.1`–`v0.5.0` 没有对应 Git tag，其日期和关联变更由 `Directory.Build.props` 与提交历史回填。后续发布由 `vX.Y.Z` tag 驱动，版本记录应在 tag 前完成。
 
-当前已经合入 `main`、但尚未属于任何正式 tag 的变化统一记录在 [`Next / Unreleased`](next.md)。`next.md` 不是版本，也不表示已经发布；正式版本文档一旦随 tag 发布，就作为历史快照保留，不再用后续修复回写旧版本行为。
+当前已经合入 `master`、但尚未属于任何正式 tag 的变化统一记录在 [`Next / Unreleased`](next.md)。`next.md` 不是版本，也不表示已经发布；正式版本文档一旦随 tag 发布，就作为历史快照保留，不再用后续修复回写旧版本行为。
 
 发布新版本时，以 `next.md` 为输入整理新的 `vX.Y.Z.md`，确认条目完整后在同一发布提交中把 `next.md` 重置为未发布模板。
 

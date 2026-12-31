@@ -4,7 +4,7 @@
 
 ## 当前变化与版本
 
-- [`versions/next.md`](versions/next.md)：已经合入 `main`、但尚未进入正式 tag 的 Next / Unreleased 变化。
+- [`versions/next.md`](versions/next.md)：已经合入 `master`、但尚未进入正式 tag 的 Next / Unreleased 变化。
 - [`versions/README.md`](versions/README.md)：逐版本历史记录；正式 tag 对应的版本文档作为历史快照保留。
 - [`Roadmap-v0.5-v0.8.md`](Roadmap-v0.5-v0.8.md)：当前路线图、后续优先级和明确延后项。
 - [`Release-Plan-v0.2-v0.3.md`](Release-Plan-v0.2-v0.3.md)：早期 `v0.2`–`v0.3` 需求与验收历史。
@@ -43,6 +43,6 @@
 ## 文档维护原则
 
 1. 已发布行为写入对应 `versions/vX.Y.Z.md`，发布后不回写历史事实。
-2. 已进入 `main` 但未发布的用户可见、兼容性、安全或运维变化先写入 `versions/next.md`。
+2. 已进入 `master` 但未发布的用户可见、兼容性、安全或运维变化先写入 `versions/next.md`。
 3. 未来计划只维护在路线图，不提前写进“已交付”或版本记录。
 4. 专题细节只在对应专题文档维护；根 README 和本页只提供稳定入口与摘要。

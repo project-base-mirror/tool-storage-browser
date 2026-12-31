@@ -4,15 +4,16 @@
 
 本仓库的公开交付由两个 GitHub Actions 工作流负责：
 
-- `.github/workflows/pages.yml`：`main` 中的 `docs/site/` 变化后部署项目主页。
-- `.github/workflows/release.yml`：推送 `vX.Y.Z` tag 后验证、测试、打包并发布 GitHub Release。
+- `.github/workflows/pages.yml`：`master` 中的 `docs/site/` 变化后部署项目主页。
+- `.github/workflows/release.yml`：推送 `vX.Y.Z` tag 后确认其提交已合入 `master`，再验证、测试、打包并发布 GitHub Release。
 
 ## 首次启用 GitHub Pages
 
 1. 打开仓库 **Settings → Pages**。
 2. 在 **Build and deployment → Source** 选择 **GitHub Actions**。
-3. 推送包含 Pages 工作流的 `main`，或在 Actions 中手工运行 **Deploy project homepage**。
-4. 部署完成后访问 <https://project-base-mirror.github.io/tool-storage-browser/>。
+3. 在 **Settings → Environments → github-pages** 确认允许 `master` 部署。发布成功后由默认分支的 `workflow_run` 触发部署，该分支的 Pages 工作流必须检出 `master`。
+4. 推送包含 Pages 工作流的 `master`，或在 Actions 中手工运行 **Deploy project homepage**。
+5. 部署完成后访问 <https://project-base-mirror.github.io/tool-storage-browser/>。
 
 工作流只发布 `docs/site/`，不会把测试数据、源码或本地 `artifacts/` 目录放入站点。
 首次启用必须由有管理权限的用户完成；工作流默认的 `GITHUB_TOKEN` 不能替代这一步。若首次运行提示 `Get Pages site failed: Not Found`，启用后重新运行即可。

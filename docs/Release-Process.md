@@ -5,12 +5,12 @@
 ## 发布边界
 
 - 每个版本的功能需求各自保持 1–2 个提交；版本号、版本记录、更新清单和发布文档作为一个发布提交收口。
-- 只从通过完整验证的 `main` 提交创建 annotated tag。
+- 只从通过完整验证的 `master` 提交创建 annotated tag。
 - `Directory.Build.props`、`docs/versions/vX.Y.Z.md`、`docs/site/update.json`、Pages 下载链接和 Release 资产名必须使用同一个版本。
-- `docs/versions/next.md` 只记录已进入 `main`、尚未进入正式 tag 的变化；已发布的 `vX.Y.Z.md` 作为历史快照，不用后续修复回写。
+- `docs/versions/next.md` 只记录已进入 `master`、尚未进入正式 tag 的变化；已发布的 `vX.Y.Z.md` 作为历史快照，不用后续修复回写。
 - 已推送的正式 tag 不移动、不覆盖；发布后发现问题时提交修复并发布下一个补丁版本。
 - GitHub Actions 是 Release 资产与 Pages 部署的唯一正式生成入口，本地包只用于发布前验证。
-- PR 和 `main` 推送会运行锁定依赖恢复、Release `-warnaserror` 构建、默认完整测试与重点覆盖率门禁；真实 MinIO、CLI 独立进程、GUI/损坏配置 Smoke、安装器生命周期与完整发布打包仍在发布前或专用工作流中执行，正式 tag 发布工作流会再次复验不可变发布树。
+- 面向 `master` 的 PR 和 `master` 推送会运行锁定依赖恢复、Release `-warnaserror` 构建、默认测试、Explorer 剪贴板检查、重点覆盖率门禁和隔离的 MinIO 集成测试。CLI 独立进程、GUI/损坏配置 Smoke、安装器生命周期与完整发布打包仍在发布前或专用工作流中执行。正式 tag 发布工作流会再次复验不可变发布树。
 
 ## 1. 发布前确认
 
@@ -86,7 +86,7 @@ MSI 安装、事务回滚、自定义目录保留、已安装 GUI/CLI 启动和�
 
 没有受信证书时可以本地构建未签名包，但不得描述为已解决 SmartScreen。自签名证书只适用于受控测试环境；公共分发应使用 Microsoft Store、Microsoft Artifact Signing、符合 Windows 信任链的 OV/EV 证书，或符合条件的开源签名服务。即使使用有效证书，新发布者仍可能需要逐步积累 SmartScreen 信誉。
 
-## 4. 提交并快进 main
+## 4. 提交并快进 master
 
 发布元数据和文档使用一个独立提交：
 
@@ -99,16 +99,16 @@ git commit -m "chore(release): prepare vX.Y.Z"
 
 ```powershell
 git fetch origin --prune --tags
-git switch main
+git switch master
 git merge --ff-only <已验证的发布分支>
-git push origin main
+git push origin master
 ```
 
-如果 `origin/main` 已前进，停止发布，先审查并整合远端变化；不要强推。
+如果 `origin/master` 已前进，停止发布，先审查并整合远端变化；不要强推。
 
 ## 5. 创建正式 Release
 
-在已推送的 `main` 发布提交上创建并推送 annotated tag：
+等 `master` 对应提交的 **Validate** 推送检查成功后，在该提交上创建并推送 annotated tag。工作流会拒绝发布尚未合入 `master` 的提交。
 
 ```powershell
 $version = "X.Y.Z"
@@ -129,11 +129,11 @@ git push origin $tag
 
 Release 必须是正式版本，即 `draft=false`、`prerelease=false`。Release 工作流也可手工重跑，默认 `create_tag=false`，输入必须是已经存在的 tag；工作流不会移动或覆盖 tag。
 
-没有本地 Git 推送认证时，可在 GitHub Actions 的 `Publish GitHub Release` 手动入口选择 `main`、填写版本 tag，并显式启用 `create_tag`，同时填写已验证的完整 `expected_main_sha`。准备步骤只允许当前 `main`、版本/清单/记录一致、且该精确提交已有成功的 Validate push 工作流；再次读取 main 后才创建 annotated tag。检查时发现 SHA 变化、最新匹配验证未成功或 tag 已存在都会失败。最后一次检查后 main 仍可能前进，但 tag 始终绑定本次已验证的精确 SHA，不会纳入随后到来的代码。此步骤使用仓库已有的临时 Actions 身份（contents write，验证仅额外读取 Actions），不保存新凭据。由于 GITHUB_TOKEN 推送不会触发新工作流，同一次运行会继续从刚创建的不可变 tag 完成正式构建与发布。
+没有本地 Git 推送认证时，可在 GitHub Actions 的 `Publish GitHub Release` 手动入口选择 `master`、填写版本 tag，并显式启用 `create_tag`，同时填写已验证的完整 `expected_master_sha`。准备步骤只允许当前 `master`、版本/清单/记录一致、且该精确提交已有成功的 Validate push 工作流；再次读取 master 后才创建 annotated tag。检查时发现 SHA 变化、最新匹配验证未成功或 tag 已存在都会失败。最后一次检查后 master 仍可能前进，但 tag 始终绑定本次已验证的精确 SHA，不会纳入随后到来的代码。此步骤使用仓库已有的临时 Actions 身份（contents write，验证仅额外读取 Actions），不保存新凭据。由于 GITHUB_TOKEN 推送不会触发新工作流，同一次运行会继续从刚创建的不可变 tag 完成正式构建与发布。
 
 ## 6. 等待并核验 Pages
 
-推送 `main` 后，`Deploy project homepage` 先校验清单与已公开 Release 资产/digest。若匹配的新 Release 尚未就绪，保留旧站点而不部署提前发布的清单；`Publish GitHub Release` 成功完成后会重新触发 Pages。Release 内部验收使用 `-SkipPages`，避免与尚未开始的 Pages 相互等待。等待 Release 与 Pages 两个工作流都成功，然后先运行默认的轻量远端验收：
+推送 `master` 后，`Deploy project homepage` 先校验清单与已公开 Release 资产/digest。若匹配的新 Release 尚未就绪，保留旧站点而不部署提前发布的清单；`Publish GitHub Release` 成功完成后会重新触发 Pages。Release 内部验收使用 `-SkipPages`，避免与尚未开始的 Pages 相互等待。等待 Release 与 Pages 两个工作流都成功，然后先运行默认的轻量远端验收：
 
 ```powershell
 pwsh .\scripts\Verify-RemoteRelease.ps1 -Tag vX.Y.Z
@@ -161,9 +161,9 @@ pwsh .\scripts\Verify-RemoteRelease.ps1 -Tag vX.Y.Z -FullDownload -RequireSignin
 
 ## 7. 失败处理
 
-- Pages 失败：修复 `main` 上的站点或清单并重新推送，让 Pages 重新部署。
+- Pages 失败：修复 `master` 上的站点或清单并重新推送，让 Pages 重新部署。
 - Release 工作流失败且 Release 尚未产生：始终保留远端 tag，不移动、不覆盖。若失败来自 tag 内的产品代码或打包逻辑，修复后发布下一个补丁版本。
-- 若失败只来自 Actions 调用参数、权限或上传等发布编排，且原 tag 的源码与本地产物已经通过同版本门禁，可在 `main` 修复工作流后使用 `workflow_dispatch` 输入原 tag 重试；工作流必须检出该不可变 tag 构建，不能用 `main` 的产品代码替换它。
+- 若失败只来自 Actions 调用参数、权限或上传等发布编排，且原 tag 的源码与本地产物已经通过同版本门禁，可在 `master` 修复工作流后使用 `workflow_dispatch` 输入原 tag 重试；工作流必须检出该不可变 tag 构建，不能用 `master` 的产品代码替换它。
 - Release 资产上传阶段偶发失败且 tag 内容正确：可对同一 tag 手工重跑工作流，工作流会覆盖同名资产。
 - Release 已发布但包有缺陷：撤下有问题的 Release 资产只用于阻止继续传播，同时立即修复并发布新补丁版本；不得用不同代码覆盖原 tag。
 - 任一在线验证失败：明确记录失败项，不把本地构建成功描述为正式发布成功。

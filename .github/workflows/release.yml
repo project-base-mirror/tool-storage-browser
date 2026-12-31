@@ -11,11 +11,11 @@ on:
         required: true
         type: string
       create_tag:
-        description: Create an annotated tag from validated main before publishing
+        description: Create an annotated tag from validated master before publishing
         type: boolean
         default: false
-      expected_main_sha:
-        description: Exact validated main SHA (required only when creating a tag)
+      expected_master_sha:
+        description: Exact validated master SHA (required only when creating a tag)
         type: string
         required: false
 
@@ -37,42 +37,42 @@ jobs:
       contents: write
       actions: read
     steps:
-      - name: Check out main for explicit tag preparation
+      - name: Check out master for explicit tag preparation
         uses: actions/checkout@v6
         with:
-          ref: main
+          ref: master
           fetch-depth: 0
 
-      - name: Require validated main and create immutable annotated tag
+      - name: Require validated master and create immutable annotated tag
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          EXPECTED_MASTER_SHA: ${{ inputs.expected_master_sha }}
           DISPATCH_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          [[ "$DISPATCH_REF" == refs/heads/main ]] || { echo 'Tag preparation must run from main.'; exit 1; }
+          [[ "$DISPATCH_REF" == refs/heads/master ]] || { echo 'Tag preparation must run from master.'; exit 1; }
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release tag.'; exit 1; }
-          [[ "$EXPECTED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'An exact main SHA is required.'; exit 1; }
-          [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]] || { echo 'Main changed before checkout.'; exit 1; }
+          [[ "$EXPECTED_MASTER_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'An exact master SHA is required.'; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_MASTER_SHA" ]] || { echo 'Master changed before checkout.'; exit 1; }
           version="$(python -c 'import xml.etree.ElementTree as E; print(E.parse("Directory.Build.props").findtext("./PropertyGroup/Version"))')"
-          [[ "$RELEASE_TAG" == "v$version" ]] || { echo 'Tag does not match the main project version.'; exit 1; }
+          [[ "$RELEASE_TAG" == "v$version" ]] || { echo 'Tag does not match the master project version.'; exit 1; }
           [[ -f "docs/versions/$RELEASE_TAG.md" ]] || { echo 'Release notes are missing.'; exit 1; }
           pwsh -NoProfile -File ./scripts/Test-UpdateManifest.ps1
-          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$EXPECTED_MAIN_SHA&per_page=100")"
-          jq -e --arg sha "$EXPECTED_MAIN_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last | .status == "completed" and .conclusion == "success"' <<< "$runs" > /dev/null || { echo 'Exact main commit has no successful Validate push run.'; exit 1; }
-          git fetch origin main --tags
-          [[ "$(git rev-parse origin/main)" == "$EXPECTED_MAIN_SHA" ]] || { echo 'Main changed after validation.'; exit 1; }
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=master&event=push&head_sha=$EXPECTED_MASTER_SHA&per_page=100")"
+          jq -e --arg sha "$EXPECTED_MASTER_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "master" and .event == "push")] | sort_by(.created_at) | last | .status == "completed" and .conclusion == "success"' <<< "$runs" > /dev/null || { echo 'Exact master commit has no successful Validate push run.'; exit 1; }
+          git fetch origin master --tags
+          [[ "$(git rev-parse origin/master)" == "$EXPECTED_MASTER_SHA" ]] || { echo 'Master changed after validation.'; exit 1; }
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             echo 'Tag already exists; use ordinary publication instead. Tags are never overwritten.'
             exit 1
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag -a "$RELEASE_TAG" "$EXPECTED_MAIN_SHA" -m "S3 Explorer $RELEASE_TAG"
+          git tag -a "$RELEASE_TAG" "$EXPECTED_MASTER_SHA" -m "S3 Explorer $RELEASE_TAG"
           git push origin "refs/tags/$RELEASE_TAG"
           [[ "$(git cat-file -t "$RELEASE_TAG")" == tag ]]
-          [[ "$(git rev-parse "$RELEASE_TAG^{}")" == "$EXPECTED_MAIN_SHA" ]]
+          [[ "$(git rev-parse "$RELEASE_TAG^{}")" == "$EXPECTED_MASTER_SHA" ]]
 
   release:
     needs: prepare-tag
@@ -97,6 +97,11 @@ jobs:
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Release tag must use vX.Y.Z: $env:RELEASE_TAG"
+          }
+
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release tag $env:RELEASE_TAG must point to a commit on master."
           }
 
           [xml]$props = Get-Content -Raw ./Directory.Build.props
