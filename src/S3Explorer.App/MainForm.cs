@@ -799,7 +799,11 @@ internal sealed partial class MainForm : Form
                 await ProcessCompletedCdnUploadsAsync([args.Task]);
             if (!_closing) InvalidateTransferredObjects(args.Task);
         };
-        _transfers.TransferFinished += (_, args) => QueueTrayTransferNotification(args.Task);
+        _transfers.TransferFinished += (_, args) =>
+        {
+            QueueTrayTransferNotification(args.Task);
+            RemoteDiagnostics.RecordTransfer(args.Task.Direction, args.Task.State, args.Task.Failure);
+        };
         _trayNotificationTimer.Tick += (_, _) => FlushTrayTransferNotifications();
         Resize += (_, _) =>
         {
@@ -855,6 +859,7 @@ internal sealed partial class MainForm : Form
         }
         _transfers.ConfigureRetryPolicy(_settings.RetryCount, _settings.RetryDelaySeconds);
         ApplySettings();
+        ApplyRemoteDiagnostics();
 
         try
         {
@@ -2246,6 +2251,8 @@ internal sealed partial class MainForm : Form
                 cached is not null, pagesReceived, itemsReceived, pageSize, timeoutSeconds,
                 Math.Round(requests.Elapsed.TotalMilliseconds, 2), Math.Round(elapsed.Elapsed.TotalMilliseconds, 2));
             RememberSample(_listingSamples, sample);
+            RemoteDiagnostics.RecordListing(sample.Operation, sample.Outcome, sample.CacheHit,
+                sample.PagesReceived, sample.ItemsReceived, sample.RequestMs, sample.TotalMs);
             if (revision == _navigationRevision)
             {
                 if (cancellationToken.IsCancellationRequested && _showingFolderPreview)
@@ -2359,10 +2366,13 @@ internal sealed partial class MainForm : Form
                 ? $"已显示 {_loadedItems.Count:N0} 个对象，还有更多"
                 : $"{_loadedItems.Count:N0} 个对象";
         UpdateObjectSelection();
-        RememberSample(_viewSamples, new ViewSample(DateTimeOffset.UtcNow, _navigationRevision,
+        var sample = new ViewSample(DateTimeOffset.UtcNow, _navigationRevision,
             preview, query.Length > 0, _objects.VirtualMode, result.Ordered.Length, result.Visible.Length,
             Math.Round(Stopwatch.GetElapsedTime(started, sorted).TotalMilliseconds, 2),
-            Math.Round(Stopwatch.GetElapsedTime(sorted).TotalMilliseconds, 2)));
+            Math.Round(Stopwatch.GetElapsedTime(sorted).TotalMilliseconds, 2));
+        RememberSample(_viewSamples, sample);
+        RemoteDiagnostics.RecordView(sample.CachedPreview, sample.VirtualMode, sample.Filtered,
+            sample.SortAndFilterMs, sample.ListUpdateMs);
 
         (S3ObjectEntry[] Ordered, S3ObjectEntry[] Visible) BuildView()
         {
@@ -2830,6 +2840,7 @@ internal sealed partial class MainForm : Form
         using var dialog = new SettingsDialog(_settings);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         _settings = dialog.Settings;
+        ApplyRemoteDiagnostics();
         _transferRuntime.Apply(_settings);
         _transfers.ConfigureRetryPolicy(_settings.RetryCount, _settings.RetryDelaySeconds);
         await _transfers.SetConcurrencyAsync(_settings.ConcurrentTransfers);

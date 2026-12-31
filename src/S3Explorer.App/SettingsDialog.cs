@@ -7,6 +7,11 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _remember = new() { Text = "记住窗口布局", AutoSize = true };
     private readonly CheckBox _delete = new() { Text = "删除前确认", AutoSize = true };
     private readonly CheckBox _overwrite = new() { Text = "覆盖前确认", AutoSize = true };
+    private readonly CheckBox _remoteDiagnostics = new()
+    {
+        Name = "EnableRemoteDiagnostics", Text = "允许向 Sentry 发送错误和性能数据",
+        AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(18, 14, 0, 0)
+    };
     private readonly CheckBox _strictDownloads = new()
     {
         Name = "RequireFullObjectChecksum", Text = "严格校验 S3 下载（队列和文件剪贴板）",
@@ -58,6 +63,7 @@ internal sealed class SettingsDialog : Form
         tabs.TabPages.Add(BuildListing());
         tabs.TabPages.Add(BuildTransfer());
         tabs.TabPages.Add(BuildSecurity());
+        tabs.TabPages.Add(BuildDiagnostics());
         var buttons = new FlowLayoutPanel
         {
             Name = "SettingsDialogFooter",
@@ -87,6 +93,7 @@ internal sealed class SettingsDialog : Form
             ConfirmDelete = _delete.Checked,
             ConfirmOverwrite = _overwrite.Checked,
             RequireFullObjectChecksum = _strictDownloads.Checked,
+            EnableRemoteDiagnostics = _remoteDiagnostics.Checked,
             AutoConnectLastProfile = _autoConnect.Checked,
             CheckForUpdatesOnStartup = _checkForUpdates.Checked,
             KeepRunningInTray = _keepRunningInTray.Checked,
@@ -114,6 +121,8 @@ internal sealed class SettingsDialog : Form
         _delete.Checked = settings.ConfirmDelete;
         _overwrite.Checked = settings.ConfirmOverwrite;
         _strictDownloads.Checked = settings.RequireFullObjectChecksum;
+        _remoteDiagnostics.Checked = settings.EnableRemoteDiagnostics;
+        _remoteDiagnostics.Enabled = RemoteDiagnostics.IsConfigured || settings.EnableRemoteDiagnostics;
         _autoConnect.Checked = settings.AutoConnectLastProfile;
         _checkForUpdates.Checked = settings.CheckForUpdatesOnStartup;
         _keepRunningInTray.Checked = settings.KeepRunningInTray;
@@ -223,6 +232,22 @@ internal sealed class SettingsDialog : Form
         table.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(3, 8, 3, 3) }, 0, row);
         table.Controls.Add(control, 1, row);
         row++;
+    }
+
+    private TabPage BuildDiagnostics()
+    {
+        var page = new TabPage("诊断");
+        page.Controls.Add(new Label
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(18),
+            Text = (RemoteDiagnostics.IsConfigured ? "" : "当前未配置 Sentry DSN，远程上报不可用。\r\n\r\n") +
+                   "开启后，S3 Explorer 会把版本、错误类型、调用栈中的方法名、传输结果和目录浏览耗时发送到 Sentry 云服务（默认美国区），用于定位故障和卡顿。\r\n\r\n" +
+                   "不上传本地日志文件、异常原文、访问凭据、存储桶名称、对象路径或搜索内容。接收服务在联网时可见来源 IP。\r\n\r\n" +
+                   "默认开启。取消勾选并点击“确定”即可停止收集。关闭后仍可在“工具”菜单查看本地日志、导出诊断报告。"
+        });
+        page.Controls.Add(_remoteDiagnostics);
+        return page;
     }
 
     private TabPage BuildSecurity()

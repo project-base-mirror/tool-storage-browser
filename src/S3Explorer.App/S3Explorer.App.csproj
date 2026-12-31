@@ -9,7 +9,14 @@
     <RootNamespace>S3Explorer.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\S3Explorer.ico</ApplicationIcon>
+    <!-- Public client DSN for the S3 Explorer Windows Forms project. -->
+    <S3EXPLORER_SENTRY_DSN Condition="'$(S3EXPLORER_SENTRY_DSN)' == ''">https://7524b07e84f60deb85a8f166bb80daed@o4512694053044224.ingest.us.sentry.io/4512694059859969</S3EXPLORER_SENTRY_DSN>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Sentry" Version="7.1.1" />
+    <AssemblyMetadata Include="S3Explorer.SentryDsn" Value="$(S3EXPLORER_SENTRY_DSN)"
+                      Condition="'$(S3EXPLORER_SENTRY_DSN)' != ''" />
+  </ItemGroup>
   <ItemGroup>
     <!-- Embedded in single-file builds as well as multi-file installer payloads. -->
     <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">

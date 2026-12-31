@@ -218,6 +218,11 @@
         "resolved": "13.0.3",
         "contentHash": "HrC5BXdl00IP9zeV+0Z848QWPAoCr9P3bDEZguI+gkLcBKAOxix/tLEAAHC+UvDNPv4a2d18lOReHMOagPa+zQ=="
       },
+      "Sentry": {
+        "type": "Transitive",
+        "resolved": "7.1.1",
+        "contentHash": "UKc4iypkkqxKZ4URnBZufsQJRKpH5WsjZO2jPT1LUzK/9RoWf78f+I1/S+khd4yj1VLKG7KnhPNXHjTJI/QkUA=="
+      },
       "System.Security.Cryptography.ProtectedData": {
         "type": "Transitive",
         "resolved": "10.0.10",
@@ -326,7 +331,8 @@
           "S3Explorer.Core": "[0.8.10, )",
           "S3Explorer.Infrastructure.Cdn": "[0.8.10, )",
           "S3Explorer.Infrastructure.Configuration": "[0.8.10, )",
-          "S3Explorer.Infrastructure.S3": "[0.8.10, )"
+          "S3Explorer.Infrastructure.S3": "[0.8.10, )",
+          "Sentry": "[7.1.1, )"
         }
       },
       "s3explorer.core": {

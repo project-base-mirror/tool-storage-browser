@@ -265,6 +265,7 @@ Cloudflare R2 建议选择独立的 `Cloudflare R2` 类型（CLI `--type r2`）�
 - 文件夹同步任务：`%APPDATA%\S3Explorer\sync-jobs.json`
 - 旧版配置首次迁移归档：`%APPDATA%\S3Explorer\legacy-archive\<UTC 时间戳>\`
 - 日志目录：`%LOCALAPPDATA%\S3Explorer\logs`
+- Windows 桌面版默认向 Sentry（美国区）发送版本、异常类型与调用栈方法名、目录浏览耗时和传输结果。可在“工具 → 选项 → 诊断”中关闭，已保存的关闭设置在升级后仍然有效。上报不包含原始日志文件、异常原文、访问凭据、存储桶名、对象路径或搜索内容。
 - `configuration.json` 整体使用 DPAPI CurrentUser 加密；SecretKey、SessionToken、CDN Secret 和 AssumeRole External ID 不会明文落盘。
 - AWS Profile/SSO 连接只保存 Profile 名称；SSO 浏览器令牌、Web Identity token 内容、环境/容器/实例角色凭据和短期角色会话不写入 `configuration.json`、连接包或日志。
 - 凭据按 Provider 和类型显式校验；Alibaba Cloud AccessKey 可由 OSS 与 Alibaba CDN 共享，腾讯云 CDN 使用 SecretId/SecretKey，Cloudflare CDN 使用 API Token；内容 Token/Header 不会与控制面或 S3 SecretKey 混用。

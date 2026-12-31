@@ -35,8 +35,11 @@ internal sealed class SimpleFileLogger
 
     public void Info(string message) => Write("INFO", message);
     public void Warning(string message) => Write("WARN", message);
-    public void Error(string message, Exception? exception = null) =>
+    public void Error(string message, Exception? exception = null)
+    {
         Write("ERROR", exception is null ? message : $"{message}: {exception.GetType().Name}: {exception.Message}\n{exception.StackTrace}");
+        if (exception is not null) RemoteDiagnostics.RecordError(exception);
+    }
 
     private void Write(string level, string message)
     {

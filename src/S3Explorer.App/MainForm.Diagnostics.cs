@@ -18,6 +18,21 @@ internal sealed partial class MainForm
     private readonly Queue<ListingSample> _listingSamples = new();
     private readonly Queue<ViewSample> _viewSamples = new();
 
+    private void ApplyRemoteDiagnostics()
+    {
+        if (_automation is not null) return;
+        try
+        {
+            RemoteDiagnostics.Configure(_settings.EnableRemoteDiagnostics, _developmentMode);
+        }
+        catch (Exception exception)
+        {
+            _logger.Error($"Sentry initialization failed ({exception.GetType().Name})");
+            MessageBox.Show(this, "无法启用远程诊断，请检查 Sentry DSN。仍可使用本地日志。",
+                "远程诊断", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
     private static void RememberSample<T>(Queue<T> samples, T sample)
     {
         if (samples.Count == 100) samples.Dequeue();

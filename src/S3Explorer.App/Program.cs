@@ -100,6 +100,7 @@ internal static class Program
                 if (eventArgs.ExceptionObject is Exception exception)
                 {
                     logger.Error("Unhandled exception", exception);
+                    RemoteDiagnostics.FlushFatalError();
                     automation?.Fail(form, exception);
                 }
             };
@@ -144,10 +145,15 @@ internal static class Program
         }
         catch (Exception exception)
         {
+            RemoteDiagnostics.RecordError(exception);
             automation?.Fail(form, exception);
             if (automation is null)
                 MessageBox.Show(exception.Message, "S3 Explorer 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
+        }
+        finally
+        {
+            RemoteDiagnostics.Close();
         }
     }
 
